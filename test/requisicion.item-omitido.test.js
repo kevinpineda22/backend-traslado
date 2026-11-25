@@ -25,14 +25,15 @@ const calls = { salida: 0, entrada: 0, ajuste: 0, enviados: [], entradas: [], it
 
 function builder(tabla) {
   let patch = null;
-  const eqs = {};
+  let ids = [];
   const b = {
     update(p) {
       patch = p;
       return b;
     },
-    eq(col, val) {
-      eqs[col] = val;
+    eq: () => b,
+    in(_col, vals) {
+      ids = vals;
       return b;
     },
     neq: () => b,
@@ -47,10 +48,10 @@ function builder(tabla) {
     then(resolve) {
       if (tabla === "traslados_items") {
         if (impl.falloItems) return resolve({ error: { message: "column siesa_omitido_auto does not exist" } });
-        calls.itemUpdates.push({ patch, eqs });
-        for (const it of row.traslados_items) {
-          if (it.codigo_item === eqs.codigo_item) Object.assign(it, patch);
-        }
+        calls.itemUpdates.push({ patch, ids });
+        const tocadas = impl.cero ? [] : row.traslados_items.filter((it) => ids.includes(it.id));
+        tocadas.forEach((it) => Object.assign(it, patch));
+        return resolve({ data: tocadas.map((it) => ({ id: it.id })), error: null });
       } else {
         Object.assign(row, patch);
       }
@@ -85,6 +86,11 @@ before(async () => {
         calls.salida += 1;
         const payload = armarSalida(d);
         calls.enviados.push(payload.Movimientos.map((m) => m.ITEM));
+        if (impl.timeoutEn === calls.salida) {
+          const e = new Error("timeout of 60000ms exceeded");
+          e.code = "ECONNABORTED";
+          throw e;
+        }
         const rechazo = impl.rechazar?.(payload, calls.salida);
         if (rechazo) {
           const e = new Error("SIESA rechazó la salida en tránsito [HTTP 400]");
@@ -175,6 +181,7 @@ beforeEach(() => {
   delete process.env.SIESA_SOLO_SALIDA;
   process.env.SIESA_ENTRADA_VERIFICAR = "0";
   process.env.SIESA_ENTRADA_ESPERA_MS = "0";
+  delete process.env.SIESA_OMISION_MAX_MS;
   delete process.env.SIESA_CONSULTA_TRANSITO;
   for (const k of Object.keys(impl)) delete impl[k];
   impl.ajusteAuto = false;
@@ -345,7 +352,7 @@ test("TOPE: si se pasa, falla sin omitir más y sin mandar un documento recortad
   assert.equal(calls.itemUpdates.length, 0, "no se marcó ninguno");
 });
 
-test("TOPE entre rondas: las marcas ya justificadas se conservan, no se omite más", async () => {
+test("TOPE entre rondas: el intento falla y las marcas de ESTE intento se REVIERTEN", async () => {
   // 5 ítems → tope 1. Ronda 1 omite el 1 (ok); ronda 2 rechaza el 2 → excede.
   impl.rechazar = itemsMalos([cod(1), cod(2)]);
 
@@ -353,10 +360,11 @@ test("TOPE entre rondas: las marcas ya justificadas se conservan, no se omite m�
 
   assert.equal(r.estado, "pendiente");
   assert.equal(calls.salida, 2);
-  assert.equal(calls.itemUpdates.length, 1);
-  assert.equal(itemDe(cod(1)).siesa_omitido_auto, true, "la marca ya hecha queda y se registra");
-  assert.equal(itemDe(cod(2)).siesa_omitido, undefined);
-  assert.equal(ultimoLog().omitidos.length, 1);
+  assert.equal(calls.itemUpdates.length, 2, "una marca y su reversión");
+  assert.ok(row.traslados_items.every((x) => !x.siesa_omitido && !x.siesa_omitido_auto), "cero marcas");
+  assert.equal(itemDe(cod(1)).siesa_omitido_motivo, null);
+  assert.equal(ultimoLog().omitidos, undefined);
+  assert.equal(ultimoLog().omitidos_revertidos.length, 1, "la reversión queda en el historial");
   assert.equal(ultimoLog().estado, "pendiente");
 });
 
@@ -422,4 +430,115 @@ test("IDEMPOTENCIA: omitido en el intento 1 y entrada caída → el intento 2 no
   assert.equal(r2.estado, "enviado");
   assert.equal(calls.salida, 2, "la salida NO se reenvió");
   assert.deepEqual(calls.entradas.at(-1), [2, 3, 4, 5].map(cod), "la entrada lee la marca persistida");
+});
+
+/* ─── Reversión de marcas cuando el intento no termina bien ─── */
+
+test("ERROR SISTÉMICO sobre el movimiento 1: ningún ítem queda marcado al fallar", async () => {
+  row.traslados_items = items(15); // tope 3
+  // Siempre señala el primer movimiento, sea cual sea: bodega/motivo/C.O. mal.
+  impl.rechazar = () => [e470(3, "Movto Inventario: Motivo no existe.")];
+
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "pendiente");
+  assert.equal(calls.salida, 4, "3 rondas omitiendo + el rechazo que excede el tope");
+  assert.ok(row.traslados_items.every((x) => !x.siesa_omitido && !x.siesa_omitido_auto));
+  assert.equal(ultimoLog().omitidos_revertidos.length, 3);
+  assert.equal(ultimoLog().omitidos, undefined);
+});
+
+test("al REINTENTAR tras el error sistémico el despacho sale completo", async () => {
+  row.traslados_items = items(15);
+  impl.rechazar = () => [e470(3, "Movto Inventario: Motivo no existe.")];
+  await enviarRequisicion("D1");
+
+  impl.rechazar = null; // ya se arregló la causa
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "enviado");
+  assert.equal(calls.enviados.at(-1).length, 15, "sin ítems perdidos en silencio");
+});
+
+test("ÉXITO: las marcas se conservan", async () => {
+  impl.rechazar = itemsMalos([cod(1)]);
+  await enviarRequisicion("D1");
+  assert.equal(itemDe(cod(1)).siesa_omitido_auto, true);
+  assert.equal(ultimoLog().omitidos.length, 1);
+  assert.equal(ultimoLog().omitidos_revertidos, undefined);
+});
+
+test("salida aceptada y entrada caída: las marcas se conservan (SIESA tiene la salida sin ese ítem)", async () => {
+  impl.rechazar = itemsMalos([cod(1)]);
+  impl.falloEntrada = true;
+  const r = await enviarRequisicion("D1");
+  assert.equal(r.estado, "pendiente");
+  assert.equal(itemDe(cod(1)).siesa_omitido_auto, true);
+  assert.equal(ultimoLog().omitidos_revertidos, undefined);
+});
+
+test("INCIERTO (sin respuesta tras omitir): las marcas se conservan", async () => {
+  impl.rechazar = itemsMalos([cod(1)]);
+  impl.timeoutEn = 2; // el reenvío no contesta: puede haber entrado
+
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "incierto");
+  assert.equal(itemDe(cod(1)).siesa_omitido_auto, true, "SIESA puede tener el documento sin ese ítem");
+  assert.equal(ultimoLog().omitidos.length, 1);
+});
+
+test("las marcas manuales y las de intentos anteriores no se tocan al revertir", async () => {
+  row.traslados_items = items(15);
+  Object.assign(row.traslados_items[10], { siesa_omitido: true, siesa_omitido_por: "ana@x.co" });
+  Object.assign(row.traslados_items[11], {
+    siesa_omitido: true,
+    siesa_omitido_auto: true,
+    siesa_omitido_por: "sistema",
+    siesa_omitido_motivo: "previo",
+  });
+  // Tope 3 y ya hay 1 automático previo: caben 2 nuevos; el error sistémico revienta el tope.
+  impl.rechazar = () => [e470(3)];
+
+  await enviarRequisicion("D1");
+
+  assert.equal(row.traslados_items[10].siesa_omitido_por, "ana@x.co");
+  assert.equal(row.traslados_items[10].siesa_omitido, true);
+  assert.equal(row.traslados_items[11].siesa_omitido_auto, true);
+  assert.equal(row.traslados_items[11].siesa_omitido_motivo, "previo");
+  assert.ok(row.traslados_items.slice(0, 10).every((x) => !x.siesa_omitido), "las de este intento, revertidas");
+});
+
+/* ─── Tiempo y verificación de la escritura ─── */
+
+test("LOCK: pasado el límite de tiempo no se abre otra ronda", async () => {
+  process.env.SIESA_OMISION_MAX_MS = "-1";
+  impl.rechazar = itemsMalos([cod(1)]);
+
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "pendiente");
+  assert.equal(calls.salida, 1, "no se reenvía con el lock por vencer");
+  assert.equal(calls.itemUpdates.length, 0);
+});
+
+test("UPDATE que no toca ninguna fila → falla como siempre y no queda nada marcado", async () => {
+  impl.cero = true;
+  impl.rechazar = itemsMalos([cod(1)]);
+
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "pendiente");
+  assert.equal(calls.salida, 1, "no reenvía algo que sería idéntico al rechazado");
+  assert.ok(row.traslados_items.every((x) => !x.siesa_omitido));
+});
+
+test("la marca va por id de fila (todas las filas del ítem), no por código", async () => {
+  row.traslados_items = [...items(5), { ...items(1)[0], id: "i1b" }];
+  impl.rechazar = itemsMalos([cod(1)]);
+
+  await enviarRequisicion("D1");
+
+  const marca = calls.itemUpdates.find((u) => u.patch.siesa_omitido === true);
+  assert.deepEqual([...marca.ids].sort(), ["i1", "i1b"]);
 });

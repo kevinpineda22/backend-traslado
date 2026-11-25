@@ -30,6 +30,9 @@ export const MAX_OMITIDOS_AUTO = 3;
 /** Tope relativo: fracción de los ítems del despacho. Se aplica el MENOR de los dos. */
 export const MAX_OMITIDOS_AUTO_PCT = 0.2;
 
+/** Un valor que parece unidad de medida: 2-3 caracteres que empiezan por letra (UND, KL, P6). */
+const UNIDAD_MEDIDA_RE = /^[A-Za-z][A-Za-z0-9]{1,2}$/;
+
 const trim = (v) => String(v ?? "").trim();
 
 /**
@@ -98,8 +101,26 @@ export function detectarItemsRechazados(siesaData, payload) {
     const indice = Number(crudo) - offset; // número de movimiento, base 1
     if (indice < 1 || indice > movimientos.length) return null;
 
-    const codigo = trim(movimientos[indice - 1]?.ITEM);
+    const movimiento = movimientos[indice - 1];
+    const codigo = trim(movimiento?.ITEM);
     if (!codigo) return null;
+
+    // Comprobación cruzada: si SIESA señala una unidad de medida ("UND", "KL", "P6")
+    // tiene que ser la que mandamos en ESE movimiento. Si no coincide, la línea
+    // no está apuntando adonde creemos (el plano se corrió) y excluir ese ítem
+    // sería adivinar.
+    const valor = trim(e.f_valor);
+    if (UNIDAD_MEDIDA_RE.test(valor) && valor.toUpperCase() !== trim(movimiento?.UNIDAD_MEDIDA).toUpperCase()) {
+      return null;
+    }
+    // Canario: hasta ahora el caso conocido es el primer movimiento. Cualquier otro
+    // índice es legítimo pero vale la pena ver en los logs la primera vez.
+    if (indice > 1) {
+      console.warn(
+        `[requisicion] rechazo de ítem mapeado al movimiento ${indice} (línea ${crudo}, ítem ${codigo}) — ` +
+          "verificar que el desfase de líneas del plano sigue siendo el esperado.",
+      );
+    }
 
     const detalle = trim(e.f_detalle ?? e.detalle) || "sin detalle";
     const previo = porCodigo.get(codigo);

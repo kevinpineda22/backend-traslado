@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 
 import { armarSalida, armarEntrada } from "../src/services/siesaRequisicion.service.js";
@@ -164,4 +164,28 @@ test("SALIDA y ENTRADA excluyen el ítem marcado automáticamente", () => {
   assert.deepEqual(entrada, salida, "las dos caras quedan alineadas");
   // El ítem sigue físicamente en el despacho.
   assert.equal(d.traslados_items.length, 3);
+});
+
+test("COMPROBACIÓN CRUZADA: si f_valor es otra unidad de medida que la enviada, no es de ítem", () => {
+  const payload = armarSalida(despachoCon(3)); // todos van en UND
+  assert.equal(detectarItemsRechazados([e470(3)], payload)?.length, 1, "UND coincide");
+  assert.equal(detectarItemsRechazados([{ ...e470(3), f_valor: "KL" }], payload), null);
+  assert.equal(detectarItemsRechazados([{ ...e470(3), f_valor: "P6" }], payload), null);
+  // Un f_valor que no parece unidad (código de ítem, vacío) no se cruza.
+  assert.equal(detectarItemsRechazados([{ ...e470(3), f_valor: "000001" }], payload)?.length, 1);
+  assert.equal(detectarItemsRechazados([{ ...e470(3), f_valor: "" }], payload)?.length, 1);
+});
+
+test("CANARIO: avisa por consola si el movimiento mapeado no es el primero", () => {
+  const payload = armarSalida(despachoCon(3));
+  const warn = mock.method(console, "warn", () => {});
+  try {
+    detectarItemsRechazados([e470(3)], payload);
+    assert.equal(warn.mock.callCount(), 0, "el primero es el caso conocido");
+    detectarItemsRechazados([e470(5)], payload);
+    assert.equal(warn.mock.callCount(), 1);
+    assert.match(String(warn.mock.calls[0].arguments[0]), /movimiento 3/);
+  } finally {
+    warn.mock.restore();
+  }
 });

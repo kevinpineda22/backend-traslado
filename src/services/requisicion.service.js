@@ -292,15 +292,26 @@ const ajusteDelIntento = (despacho) =>
 
 /**
  * Ítems que el sistema excluyó SOLO de SIESA durante el intento en curso, por
- * despacho. Vive en memoria (WeakMap): solo alimenta el log del intento; lo que
- * persiste es la marca en `traslados_items`.
+ * despacho. Vive en memoria (WeakMap): alimenta el log del intento y permite
+ * REVERTIR las marcas si el intento termina mal; lo que persiste es la marca en
+ * `traslados_items`.
+ *   lista:     [{codigo_item, descripcion, motivo}] para el log
+ *   ids:       ids de las filas que ESTE intento marcó (y solo esas)
+ *   revertido: true si ya se deshicieron
  */
 const omitidosDelIntento = new WeakMap();
 
-/** Campo `omitidos` del log del intento ({} si no hubo, para no ensuciar el historial). */
+/** Campo del log del intento ({} si no hubo, para no ensuciar el historial). */
 const omitidosLog = (despacho) => {
-  const lista = omitidosDelIntento.get(despacho);
-  return lista?.length ? { omitidos: lista } : {};
+  const e = omitidosDelIntento.get(despacho);
+  if (!e?.lista.length) return {};
+  return e.revertido ? { omitidos_revertidos: e.lista } : { omitidos: e.lista };
+};
+
+/** Tiempo máximo (ms) del intento para seguir con otra ronda: el lock dura 120 s y el POST hasta 60 s. */
+const maxMsParaOtraRonda = () => {
+  const v = Number(process.env.SIESA_OMISION_MAX_MS);
+  return Number.isFinite(v) ? v : 60_000;
 };
 
 /**
@@ -310,22 +321,28 @@ const omitidosLog = (despacho) => {
  *
  * El ítem sigue en el despacho: recepción y auditoría lo cuentan igual.
  *
- * Marca por (despacho, código): cubre todos los renglones del ítem, porque el plano
- * los consolida en un solo movimiento. Si la BD falla (p. ej. falta la mig. 044) se
- * lanza y el llamador cae al comportamiento de siempre: fallar sin omitir.
+ * Se marcan las FILAS por id (solo las que hoy van a SIESA, nunca las ya excluidas
+ * a mano) y se exige que la BD confirme todas: un UPDATE que no toca nada dejaría el
+ * reenvío igual al rechazado. Si algo falla (p. ej. falta la mig. 044) se lanza y el
+ * llamador cae al comportamiento de siempre: fallar sin omitir.
  */
 async function omitirItemsAuto(despacho, rechazados) {
   const ahora = new Date().toISOString();
-  const motivoDe = new Map(
-    rechazados.map((r) => [
-      r.codigo,
-      `SIESA rechazó el ítem ${r.codigo} (línea ${r.linea} del plano): ${r.motivo}`.slice(0, 500),
-    ]),
-  );
+  const e = omitidosDelIntento.get(despacho) || { lista: [], ids: [], revertido: false };
+  omitidosDelIntento.set(despacho, e);
 
-  // Un UPDATE por ítem: cada uno lleva SU motivo.
-  for (const [codigo, motivo] of motivoDe) {
-    const { error } = await supabase
+  for (const r of rechazados) {
+    const codigo = r.codigo;
+    const motivo = `SIESA rechazó el ítem ${codigo} (línea ${r.linea} del plano): ${r.motivo}`.slice(0, 500);
+    const filas = (despacho.traslados_items || []).filter(
+      (it) => String(it.codigo_item ?? "").trim() === codigo && !it.siesa_omitido,
+    );
+    const ids = filas.map((it) => it.id);
+    if (!ids.length) throw new Error(`el ítem ${codigo} no tiene filas por excluir`);
+
+    // Se registran ANTES de confirmar: si la BD toca algunas y falla, la reversión las ve.
+    e.ids.push(...ids);
+    const { data, error } = await supabase
       .from("traslados_items")
       .update({
         siesa_omitido: true,
@@ -334,18 +351,17 @@ async function omitirItemsAuto(despacho, rechazados) {
         siesa_omitido_auto: true,
         siesa_omitido_motivo: motivo,
       })
-      .eq("despacho_id", despacho.id)
-      .eq("codigo_item", codigo);
+      .in("id", ids)
+      .select("id");
     if (error) throw new Error(`no se pudo marcar el ítem ${codigo}: ${error.message}`);
-  }
+    if ((data?.length ?? 0) !== ids.length) {
+      throw new Error(
+        `la BD marcó ${data?.length ?? 0} de ${ids.length} fila(s) del ítem ${codigo}`,
+      );
+    }
 
-  // Y en el objeto en memoria: el reenvío rearma el plano desde acá.
-  const registro = omitidosDelIntento.get(despacho) || [];
-  for (const [codigo, motivo] of motivoDe) {
-    let descripcion = null;
-    for (const it of despacho.traslados_items || []) {
-      if (String(it.codigo_item ?? "").trim() !== codigo) continue;
-      descripcion ??= it.descripcion ?? null;
+    // Y en el objeto en memoria: el reenvío rearma el plano desde acá.
+    for (const it of filas) {
       Object.assign(it, {
         siesa_omitido: true,
         siesa_omitido_at: ahora,
@@ -354,9 +370,54 @@ async function omitirItemsAuto(despacho, rechazados) {
         siesa_omitido_motivo: motivo,
       });
     }
-    registro.push({ codigo_item: codigo, descripcion, motivo });
+    e.lista.push({ codigo_item: codigo, descripcion: filas[0]?.descripcion ?? null, motivo });
   }
-  omitidosDelIntento.set(despacho, registro);
+}
+
+/**
+ * Deshace las marcas automáticas que ESTE intento escribió, si el intento terminó
+ * sin que SIESA aceptara la salida.
+ *
+ * POR QUÉ. Las marcas se persisten antes de cada reenvío (la entrada y el siguiente
+ * armado dependen de ellas), pero una exclusión solo está justificada si con ella el
+ * documento ENTRÓ. Un error sistémico (bodega, motivo, C.O.) reportado sobre el
+ * movimiento 1 iría vaciando ítems buenos ronda tras ronda; si el intento falla,
+ * esas marcas se quedarían y el reintento —ya arreglada la causa— mandaría sin ellos.
+ *
+ * NO se revierte si la salida ya fue aceptada en este intento (el documento de SIESA
+ * ya existe SIN esos ítems: la entrada debe seguir excluyéndolos) ni si el resultado
+ * es 'incierto' (puede haber entrado). Solo toca filas de este intento por id: nunca
+ * marcas manuales ni automáticas de intentos anteriores.
+ */
+async function revertirOmitidosAuto(despacho) {
+  const e = omitidosDelIntento.get(despacho);
+  if (!e || e.revertido || !e.ids.length) return;
+  if (despacho.siesa_salida_at) return;
+
+  const limpio = {
+    siesa_omitido: false,
+    siesa_omitido_at: null,
+    siesa_omitido_por: null,
+    siesa_omitido_auto: false,
+    siesa_omitido_motivo: null,
+  };
+  const { error } = await supabase.from("traslados_items").update(limpio).in("id", e.ids);
+  if (error) {
+    console.error(
+      `[requisicion] despacho ${despacho.id}: NO se pudieron revertir las exclusiones automáticas ` +
+        `(${error.message}). Revisar los ítems con siesa_omitido_auto = true.`,
+    );
+    return;
+  }
+  const revertir = new Set(e.ids);
+  for (const it of despacho.traslados_items || []) {
+    if (revertir.has(it.id)) Object.assign(it, limpio);
+  }
+  e.revertido = true;
+  console.warn(
+    `[requisicion] ↩️ despacho ${despacho.id}: el intento falló; se revierten las exclusiones ` +
+      `automáticas (${e.lista.map((x) => x.codigo_item).join(", ")}).`,
+  );
 }
 
 /**
@@ -451,7 +512,7 @@ async function faltantesExtraSinOrigen(despacho, faltantes, err) {
  *
  * @param {object} despacho - cabecera + items (recién leído de la BD)
  */
-async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste: false }) {
+async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste: false, inicio: Date.now() }) {
   try {
     return await importarSalida(despacho);
   } catch (err) {
@@ -470,6 +531,14 @@ async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste:
     if (rechazados) {
       const codigos = rechazados.map((r) => r.codigo);
       const veredicto = evaluarOmision(despacho, codigos);
+      // El lock del despacho dura 120 s y cada POST puede tardar hasta 60 s, y el
+      // lock no se renueva: pasado el límite no se abre otra ronda, para no seguir
+      // escribiendo al ERP con el lock vencido (otra instancia podría haberlo tomado).
+      const transcurrido = Date.now() - estado.inicio;
+      if (veredicto.ok && transcurrido > maxMsParaOtraRonda()) {
+        veredicto.ok = false;
+        veredicto.detalle = `el intento lleva ${Math.round(transcurrido / 1000)} s y el lock no se renueva`;
+      }
       if (!veredicto.ok) {
         console.warn(
           `[requisicion] despacho ${despacho.id}: rechazo por ítem(s) ${codigos.join(", ")} ` +
@@ -1254,6 +1323,10 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
             ? "fallido"
             : "pendiente";
       const msg = String(err.message).slice(0, 1000);
+
+      // Las exclusiones automáticas de ESTE intento solo valen si la salida entró.
+      // Con 'incierto' se conservan: SIESA puede tener el documento sin esos ítems.
+      if (estado !== "incierto") await revertirOmitidosAuto(despacho);
 
       await marcar(id, {
         siesa_estado: estado,
