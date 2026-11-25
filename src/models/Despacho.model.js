@@ -1188,14 +1188,26 @@ export async function marcarItemsSiesaOmitido(id, itemIds, omitido, correo = nul
   }
 
   const parche = omitido
-    ? { siesa_omitido: true, siesa_omitido_at: new Date().toISOString(), siesa_omitido_por: correo }
-    : { siesa_omitido: false, siesa_omitido_at: null, siesa_omitido_por: null };
+    ? {
+        siesa_omitido: true,
+        siesa_omitido_at: new Date().toISOString(),
+        siesa_omitido_por: correo,
+        siesa_omitido_auto: false,
+        siesa_omitido_motivo: null,
+      }
+    : {
+        siesa_omitido: false,
+        siesa_omitido_at: null,
+        siesa_omitido_por: null,
+        siesa_omitido_auto: false,
+        siesa_omitido_motivo: null,
+      };
 
   const { data, error } = await supabase
     .from("traslados_items")
     .update(parche)
     .in("id", validos)
-    .select("id, siesa_omitido, siesa_omitido_at, siesa_omitido_por");
+    .select("id, siesa_omitido, siesa_omitido_at, siesa_omitido_por, siesa_omitido_auto, siesa_omitido_motivo");
   if (error) throw new Error(`Error al marcar los ítems: ${error.message}`);
 
   return { actualizados: data?.length || 0, items: data || [] };

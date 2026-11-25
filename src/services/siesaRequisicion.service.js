@@ -564,12 +564,15 @@ async function postConector(payload) {
 }
 
 /** Convierte un rechazo de SIESA en un Error con la respuesta cruda adjunta. */
-function errorRechazo(cara, status, data) {
+function errorRechazo(cara, status, data, payload) {
   const err = new Error(`SIESA rechazó la ${cara} en tránsito [HTTP ${status}]: ${detalleError(data)}`);
   // Adjuntamos la respuesta cruda para que el orquestador decida si el rechazo es
   // un faltante de stock ajustable (registro 470) sin re-parsear el mensaje.
   err.siesaData = data;
   err.httpStatus = status;
+  // El plano que se mandó: con él se puede traducir un `f_nro_linea` del rechazo al
+  // ítem exacto (ver siesaItemRechazo.service). No se persiste, viaja solo en memoria.
+  if (payload) err.payload = payload;
   return err;
 }
 
@@ -611,7 +614,7 @@ export async function importarSalida(despacho) {
   }
 
   const { data, status } = await postConector(payload);
-  if (status >= 400 || !respuestaOk(data)) throw errorRechazo("salida", status, data);
+  if (status >= 400 || !respuestaOk(data)) throw errorRechazo("salida", status, data, payload);
 
   return { ok: true, docto: doctoDe(data), respuesta: data, payload };
 }
@@ -658,7 +661,7 @@ export async function importarEntrada(despacho, salidaDocto) {
   }
 
   const { data, status } = await postConector(payload);
-  if (status >= 400 || !respuestaOk(data)) throw errorRechazo("entrada", status, data);
+  if (status >= 400 || !respuestaOk(data)) throw errorRechazo("entrada", status, data, payload);
 
   return { ok: true, docto: doctoDe(data), respuesta: data, payload };
 }

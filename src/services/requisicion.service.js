@@ -15,6 +15,11 @@ import {
   ajusteAutoHabilitado,
 } from "./siesaAjuste.service.js";
 import {
+  detectarItemsRechazados,
+  evaluarOmision,
+  MAX_RONDAS_OMISION,
+} from "./siesaItemRechazo.service.js";
+import {
   buscarSalida,
   buscarEntrada,
   existeSalida,
@@ -286,6 +291,75 @@ const ajusteDelIntento = (despacho) =>
   despacho.siesa_ajuste_estado === "hecho" ? "hecho" : null;
 
 /**
+ * Ítems que el sistema excluyó SOLO de SIESA durante el intento en curso, por
+ * despacho. Vive en memoria (WeakMap): solo alimenta el log del intento; lo que
+ * persiste es la marca en `traslados_items`.
+ */
+const omitidosDelIntento = new WeakMap();
+
+/** Campo `omitidos` del log del intento ({} si no hubo, para no ensuciar el historial). */
+const omitidosLog = (despacho) => {
+  const lista = omitidosDelIntento.get(despacho);
+  return lista?.length ? { omitidos: lista } : {};
+};
+
+/**
+ * Excluye de SIESA (salida Y entrada) los ítems que SIESA rechazó por sí mismos.
+ * Es lo que hace a mano la marca `siesa_omitido` (mig. 029), más `siesa_omitido_auto`
+ * y el motivo para que se vea que lo hizo el sistema y por qué.
+ *
+ * El ítem sigue en el despacho: recepción y auditoría lo cuentan igual.
+ *
+ * Marca por (despacho, código): cubre todos los renglones del ítem, porque el plano
+ * los consolida en un solo movimiento. Si la BD falla (p. ej. falta la mig. 044) se
+ * lanza y el llamador cae al comportamiento de siempre: fallar sin omitir.
+ */
+async function omitirItemsAuto(despacho, rechazados) {
+  const ahora = new Date().toISOString();
+  const motivoDe = new Map(
+    rechazados.map((r) => [
+      r.codigo,
+      `SIESA rechazó el ítem ${r.codigo} (línea ${r.linea} del plano): ${r.motivo}`.slice(0, 500),
+    ]),
+  );
+
+  // Un UPDATE por ítem: cada uno lleva SU motivo.
+  for (const [codigo, motivo] of motivoDe) {
+    const { error } = await supabase
+      .from("traslados_items")
+      .update({
+        siesa_omitido: true,
+        siesa_omitido_at: ahora,
+        siesa_omitido_por: "sistema",
+        siesa_omitido_auto: true,
+        siesa_omitido_motivo: motivo,
+      })
+      .eq("despacho_id", despacho.id)
+      .eq("codigo_item", codigo);
+    if (error) throw new Error(`no se pudo marcar el ítem ${codigo}: ${error.message}`);
+  }
+
+  // Y en el objeto en memoria: el reenvío rearma el plano desde acá.
+  const registro = omitidosDelIntento.get(despacho) || [];
+  for (const [codigo, motivo] of motivoDe) {
+    let descripcion = null;
+    for (const it of despacho.traslados_items || []) {
+      if (String(it.codigo_item ?? "").trim() !== codigo) continue;
+      descripcion ??= it.descripcion ?? null;
+      Object.assign(it, {
+        siesa_omitido: true,
+        siesa_omitido_at: ahora,
+        siesa_omitido_por: "sistema",
+        siesa_omitido_auto: true,
+        siesa_omitido_motivo: motivo,
+      });
+    }
+    registro.push({ codigo_item: codigo, descripcion, motivo });
+  }
+  omitidosDelIntento.set(despacho, registro);
+}
+
+/**
  * Traslada `siesaData`/`httpStatus` de un error a otro que lo envuelve.
  *
  * `importarSalida` adjunta la respuesta CRUDA de SIESA al error. Cuando ese
@@ -377,10 +451,51 @@ async function faltantesExtraSinOrigen(despacho, faltantes, err) {
  *
  * @param {object} despacho - cabecera + items (recién leído de la BD)
  */
-async function enviarSalidaConAjuste(despacho) {
+async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste: false }) {
   try {
     return await importarSalida(despacho);
   } catch (err) {
+    // ── RECHAZO POR UN ÍTEM (no por stock) ──
+    // Si SIESA señala renglones concretos (registro 470 que NO es faltante) se los
+    // excluye de SIESA (salida y entrada) y se reenvía el resto en este mismo
+    // intento, hasta MAX_RONDAS_OMISION veces. Un rechazo es un documento que NO se
+    // creó, así que reenviar no duplica nada; y una salida ya aceptada nunca llega
+    // acá (enviarTransito la saltea antes de importar).
+    // Cualquier duda (línea inmapeable, error de cabecera, tope, documento vacío)
+    // deja el flujo de siempre: el error se propaga y el despacho falla.
+    const rechazados =
+      estado.rondas < MAX_RONDAS_OMISION
+        ? detectarItemsRechazados(err.siesaData, err.payload)
+        : null;
+    if (rechazados) {
+      const codigos = rechazados.map((r) => r.codigo);
+      const veredicto = evaluarOmision(despacho, codigos);
+      if (!veredicto.ok) {
+        console.warn(
+          `[requisicion] despacho ${despacho.id}: rechazo por ítem(s) ${codigos.join(", ")} ` +
+            `NO se excluye (${veredicto.detalle}). Se falla como siempre.`,
+        );
+        throw err;
+      }
+      try {
+        await omitirItemsAuto(despacho, rechazados);
+      } catch (e) {
+        console.error(
+          `[requisicion] despacho ${despacho.id}: no se pudo excluir el ítem rechazado ` +
+            `(${e.message}). Se falla como siempre.`,
+        );
+        throw err;
+      }
+      console.log(
+        `[requisicion] 🚫 despacho ${despacho.id}: SIESA rechazó el/los ítem(s) ${codigos.join(", ")}. ` +
+          `Se excluyen de SIESA y se reenvía el resto (ronda ${estado.rondas + 1}/${MAX_RONDAS_OMISION}).`,
+      );
+      return enviarSalidaConAjuste(despacho, { ...estado, rondas: estado.rondas + 1 });
+    }
+
+    // Tras el ajuste ya no hay más trucos: el error del reintento sube tal cual.
+    if (estado.trasAjuste) throw err;
+
     const autoOn = ajusteAutoHabilitado();
     const faltantes = autoOn ? detectarFaltantes(err.siesaData) : [];
     // Log conclusivo: dice si el flag está prendido y cuántos faltantes se
@@ -454,8 +569,9 @@ async function enviarSalidaConAjuste(despacho) {
       }; ${itemsTxt}). Reintentando el traslado.`,
     );
 
-    // Reintento único: si vuelve a fallar, cae al catch de enviarRequisicion.
-    return await importarSalida(despacho);
+    // Reintento único: si vuelve a fallar, cae al catch de enviarRequisicion (salvo
+    // que el nuevo rechazo sea de un ÍTEM, que se maneja arriba).
+    return await enviarSalidaConAjuste(despacho, { ...estado, trasAjuste: true });
   }
 }
 
@@ -1049,6 +1165,7 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
             fase: "espera-entrada",
             resultado: `esperando ${min} min para mandar la entrada`,
             salida_docto: r.salidaDocto || null,
+            ...omitidosLog(despacho),
           }),
         });
         console.log(
@@ -1078,6 +1195,7 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
             resultado: "solo salida",
             salida_docto: r.salidaDocto || null,
             ajuste: ajusteDelIntento(despacho),
+            ...omitidosLog(despacho),
           }),
         });
         console.log(
@@ -1109,6 +1227,7 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
           salida_docto: r.salidaDocto || null,
           entrada_docto: r.docto || null,
           ajuste: ajusteDelIntento(despacho),
+          ...omitidosLog(despacho),
         }),
       });
       console.log(
@@ -1147,6 +1266,7 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
           error: msg,
           http_status: err.httpStatus ?? null,
           ajuste: ajusteDelIntento(despacho),
+          ...omitidosLog(despacho),
         }),
       });
       if (estado === "incierto") {
