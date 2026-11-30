@@ -20,14 +20,17 @@ export async function listar(req, res, next) {
 }
 
 /**
- * GET /api/grupos/:id?usuario=correo
+ * GET /api/grupos/:id?usuario=correo&resolucion=1
  * Vista agrupada: el grupo, cada parte con su estado, avance y estado SIESA.
+ * `resolucion=1` (admin) suma a cada parte viva su `resolucion`: esperando / bloqueada por
+ * usuario X / resuelta con cierre pendiente (y el motivo si el cierre automático falló).
  * 404 si no existe o la bandera está apagada.
  */
 export async function obtener(req, res, next) {
   try {
     const usuario = req.query.usuario ? String(req.query.usuario) : undefined;
-    const data = await GruposService.obtenerGrupo(req.params.id, { usuario });
+    const resolucion = ["1", "true"].includes(String(req.query.resolucion ?? ""));
+    const data = await GruposService.obtenerGrupo(req.params.id, { usuario, resolucion });
     res.json({ ok: true, data });
   } catch (error) {
     next(error);
@@ -90,6 +93,52 @@ export async function forzarCierre(req, res, next) {
       usuario: req.params.usuario,
       admin: req.body.admin,
     });
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/grupos/:id/partes/:parteId/cerrar   body { admin }
+ * "Cerrar parte" (admin): suelta a quien retiene, pasa la cola a una continuación y pasa la
+ * parte a Pendiente_carga. 409 PARTE_SIN_ATENDER | PARTE_SIN_RESOLVER | PARTE_NO_CERRABLE, o el
+ * error del cierre (p. ej. CONTENEDORES_ABIERTOS: la parte queda En_recoleccion).
+ */
+export async function cerrarParte(req, res, next) {
+  try {
+    const data = await PriorizacionService.cerrarParte(req.params.id, req.params.parteId, {
+      admin: req.body.admin,
+    });
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/grupos/:id/partes/:parteId/continuacion   body { admin }
+ * Pasa lo libre y sin tocar de la parte a una parte NUEVA del grupo (sin cerrar nada).
+ */
+export async function continuarParte(req, res, next) {
+  try {
+    const data = await PriorizacionService.continuarParte(req.params.id, req.params.parteId, {
+      admin: req.body.admin,
+    });
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/grupos/:id/cerrar   body { admin }
+ * "Cerrar grupo" (admin, explícito): suelta a todos, devuelve la cola al Borrador de la ruta,
+ * borra las partes vacías y cierra el grupo. Repetible (idempotente).
+ */
+export async function cerrarGrupo(req, res, next) {
+  try {
+    const data = await PriorizacionService.cerrarGrupo(req.params.id, { admin: req.body.admin });
     res.json({ ok: true, data });
   } catch (error) {
     next(error);

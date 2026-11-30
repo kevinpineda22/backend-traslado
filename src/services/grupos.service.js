@@ -252,8 +252,9 @@ export async function listarGrupos(destino) {
  * Con `usuario` (`?usuario=`) agrega la vista de su cola (S4b): `items` (SOLO los renglones
  * asignados a él en partes vivas, sin distinguir mayúsculas), `sesion` ({estado, cupo,
  * asignados, pendientes}) y `cola` ({restantes}). Sin `usuario` la respuesta es la de S3.
+ * Con `resolucion` (admin) cada parte trae además `resolucion` (ver `resolucionDePartes`).
  */
-export async function obtenerGrupo(id, { usuario } = {}) {
+export async function obtenerGrupo(id, { usuario, resolucion = false } = {}) {
   const grupo = await GrupoModel.findById(id);
   if (!grupo) throw createError(404, "Grupo no encontrado");
   // Con la bandera apagada los despachos del grupo son despachos normales: el grupo no
@@ -264,9 +265,15 @@ export async function obtenerGrupo(id, { usuario } = {}) {
   if (!ctx) throw createError(404, "Grupo no encontrado");
 
   const despachos = await GrupoModel.partesDe([id]);
-  const partes = partesOrdenadas(despachos);
+  // R9.5 (vista del admin, opt-in con `resolucion`): cada parte viva trae su resolución
+  // (esperando / bloqueada por usuario X / lista para cerrar). Sin `resolucion` la vista es la
+  // de S3/S4b.1 y no lee sesiones ni renglones de más (la consulta el despachador a menudo).
+  const lectura = resolucion ? await Priorizacion.resolucionDePartes(id, despachos) : null;
+  const partes = lectura
+    ? partesOrdenadas(despachos).map((p) => ({ ...p, resolucion: lectura.resoluciones.get(p.id) ?? null }))
+    : partesOrdenadas(despachos);
   const vista = { grupo, partes, resumen: resumenDe(partes) };
   const nombre = typeof usuario === "string" ? usuario.trim() : "";
   if (!nombre) return vista;
-  return { ...vista, ...(await Priorizacion.vistaUsuario(ctx, id, despachos, nombre)) };
+  return { ...vista, ...(await Priorizacion.vistaUsuario(ctx, id, despachos, nombre, { filas: lectura?.filas })) };
 }

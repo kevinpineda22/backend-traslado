@@ -6,6 +6,7 @@ import * as DespachoModel from "../models/Despacho.model.js";
 import { createError } from "../middleware/errorHandler.js";
 import { getFlujoPorDestino } from "../config/flujos.js";
 import { calcularBucket, UNIVERSO_MAX } from "./priorizacionBuckets.js";
+import * as Resolucion from "./priorizacionResolucion.js";
 
 // Namespace (`import * as`) y no imports con nombre de Config.model: los tests mockean
 // ese módulo con una lista fija de exports, y un import con nombre que el mock no trae
@@ -207,27 +208,280 @@ export async function obtenerRevision(destino, { ahora = new Date() } = {}) {
   });
 }
 
+/* =============================================================================
+   Resolución de una parte y cierre automático (spec D9, R9.2, R9.5; S4b.3).
+
+   Una parte En_recoleccion de un grupo está RESUELTA cuando no le queda ningún renglón sin
+   tocar que esté sin dueño (cola) o en manos de una sesión `activa` (ver
+   `priorizacionResolucion.js`). Al resolverse pasa SOLA a Pendiente_carga, y ese cierre va por
+   el mismo `cambiarEstado` de siempre (validación de canastillas, auto-clasificación y correo
+   de cierre): acá no se reimplementa nada de eso.
+   ============================================================================= */
+
 /**
- * HOOK DE DIFERIDO SIESA / MANIFIESTO (spec R4.5) — se activa en S4.
+ * Punto de enganche del cierre de partes. `despacho.service` registra `cambiarEstado` al
+ * cargarse. No se importa ese servicio desde acá a propósito: él ya importa este módulo (un
+ * ciclo) y arrastraría SIESA, correos y Excel a todo lo que use la cola.
  *
- * Regla de negocio: una parte que todavía tiene renglones de la cola sin asignar y sin
- * tocar NO debe generar su requisición SIESA ni su manifiesto hasta que "se resuelva"
- * (R9.2) o el admin la cierre. Quien emite esos documentos (`cambiarEstado` → Recolectado
- * y `cargarCamion`) pregunta acá antes de hacerlo.
- *
- * EN S3 NO HAY COLA (no existe `asignado_a`), así que toda parte está resuelta por
- * definición y la función devuelve siempre `{ resuelta: true }`: el comportamiento es
- * idéntico al de antes. S4 reemplaza el cuerpo por la evaluación real (renglones sin tocar
- * sin dueño o en manos de una sesión `activa`) sin tocar a los llamadores.
- *
- * Contrato para S4: devolver `{ resuelta: false, motivo }` mantiene la parte sin
- * requisición/manifiesto; nunca debe lanzar (ante la duda, `resuelta: true`).
- *
- * @param {string} _despachoId
- * @returns {Promise<{resuelta: boolean, motivo?: string}>}
+ * @type {((parteId: string) => Promise<unknown>)|null}
  */
-export async function estadoResolucionParte(_despachoId) {
-  return { resuelta: true };
+let cerrarParteFn = null;
+
+/** @param {((parteId: string) => Promise<unknown>)|null} fn - pasa la parte a Pendiente_carga */
+export function registrarCierreDePartes(fn) {
+  cerrarParteFn = typeof fn === "function" ? fn : null;
+}
+
+/**
+ * Último fallo del cierre automático por parte (para mostrarlo "bloqueada: motivo" al admin).
+ * Vive en memoria del proceso (BEST-EFFORT, por instancia: con varias instancias, o tras un reinicio,
+ * el motivo puede no estar): es solo el MOTIVO. Que una parte está lista y sin cerrar se
+ * deduce siempre de los datos (En_recoleccion + resuelta), con o sin este mapa.
+ * @type {Map<string, {motivo: string, codigo: string|null, at: string}>}
+ */
+const fallosCierre = new Map();
+
+/**
+ * Códigos estables de las carreras de estado (los pone `Despacho.model`: `updateStatus` e
+ * `iniciarRecoleccion`). Se reconocen por código y no por texto; el texto queda como respaldo
+ * para errores viejos sin código.
+ */
+const CODIGOS_CARRERA = new Set(["TRANSICION_INVALIDA", "ESTADO_CAMBIADO", "PARTE_YA_TOMADA"]);
+
+/** El cierre perdió una carrera: otro ya movió la parte. No es un bloqueo. */
+function esCarreraDeCierre(err) {
+  if (err?.statusCode !== 409) return false;
+  if (CODIGOS_CARRERA.has(err.codigo)) return true;
+  return !err.codigo && /cambió de estado|Transición inválida/i.test(String(err.message || ""));
+}
+
+/** Mensaje apto para el admin: los errores de negocio se muestran, los internos no. */
+function motivoDeFallo(err) {
+  return err?.statusCode && err.statusCode < 500
+    ? String(err.message)
+    : "El cierre automático falló por un error interno. Reintentá con «cerrar parte».";
+}
+
+/**
+ * Cierra UNA parte ya resuelta por el punto de cierre. Nunca lanza.
+ * @returns {Promise<{cerrada: boolean, bloqueo?: {parte_id, motivo, codigo}}>}
+ */
+async function intentarCerrarParte(parteId) {
+  if (!cerrarParteFn) {
+    console.warn(`[cola] no hay punto de cierre registrado: la parte ${parteId} queda sin cerrar`);
+    return { cerrada: false };
+  }
+  try {
+    await cerrarParteFn(parteId);
+    fallosCierre.delete(parteId);
+    return { cerrada: true };
+  } catch (err) {
+    if (esCarreraDeCierre(err)) return { cerrada: false };
+    const bloqueo = { parte_id: parteId, motivo: motivoDeFallo(err), codigo: err?.codigo ?? null };
+    fallosCierre.set(parteId, { motivo: bloqueo.motivo, codigo: bloqueo.codigo, at: new Date().toISOString() });
+    console.error(`[cola] no se pudo cerrar la parte ${parteId}: ${err?.message}`);
+    return { cerrada: false, bloqueo };
+  }
+}
+
+/** Renglones de las partes dadas (columnas mínimas) y estado de sesión de cada usuario del grupo. */
+async function leerEstadoDeResolucion(grupoId, parteIds) {
+  const [filas, sesiones] = await Promise.all([
+    ColaModel.leerFilasVivas(parteIds),
+    ColaModel.sesionesDelGrupo(grupoId),
+  ]);
+  return { filas, estados: Resolucion.estadoPorUsuario(sesiones) };
+}
+
+function agruparPorParte(filas) {
+  const porParte = new Map();
+  for (const f of filas) {
+    if (!porParte.has(f.despacho_id)) porParte.set(f.despacho_id, []);
+    porParte.get(f.despacho_id).push(f);
+  }
+  return porParte;
+}
+
+/**
+ * Evalúa las partes En_recoleccion del grupo y cierra las que quedaron resueltas (R9.2).
+ * Corre después de cada terminar / liberar / forzar cierre / reclamar.
+ *
+ * - Una parte SIN renglones no se cierra sola (no hay nada que contar).
+ * - Si el cierre falla (p. ej. canastillas abiertas) la parte queda En_recoleccion y sale en
+ *   `bloqueadas` con el motivo; el admin lo ve en la vista del grupo.
+ * - Puede lanzar si no se pueden LEER los datos: los llamadores de la cola lo tragan
+ *   (`evaluarResolucion`) porque la asignación ya se hizo en la base.
+ *
+ * @returns {Promise<{cerradas: string[], bloqueadas: {parte_id: string, motivo: string, codigo: string|null}[],
+ *   sin_resolver: {parte_id: string, mensaje: string}[]}>} `sin_resolver`: partes con renglones que
+ *   todavía no están resueltas (cola o dueño bloqueante)
+ */
+export async function resolverGrupo(grupoId, { partes } = {}) {
+  const resultado = { cerradas: [], bloqueadas: [], sin_resolver: [] };
+  const todas = partes ?? (await GrupoModel.partesDe([grupoId]));
+  const enRecoleccion = todas.filter((d) => d.estado === "En_recoleccion" && d.inactivo !== true);
+  if (enRecoleccion.length === 0) return resultado;
+
+  const { filas, estados } = await leerEstadoDeResolucion(
+    grupoId,
+    enRecoleccion.map((d) => d.id),
+  );
+  const porParte = agruparPorParte(filas);
+  for (const parte of enRecoleccion) {
+    const suyas = porParte.get(parte.id) ?? [];
+    if (suyas.length === 0) continue;
+    const resolucion = Resolucion.calcularResolucion(suyas, estados);
+    if (!resolucion.resuelta) {
+      resultado.sin_resolver.push({ parte_id: parte.id, mensaje: Resolucion.mensajeResolucion(resolucion) });
+      continue;
+    }
+    const r = await intentarCerrarParte(parte.id);
+    if (r.cerrada) resultado.cerradas.push(parte.id);
+    if (r.bloqueo) resultado.bloqueadas.push(r.bloqueo);
+  }
+  return resultado;
+}
+
+/** `resolverGrupo` para los endpoints de la cola: un fallo de lectura se informa pero no tumba la respuesta. */
+async function evaluarResolucion(grupoId) {
+  try {
+    return await resolverGrupo(grupoId);
+  } catch (err) {
+    console.error(`[cola] no se pudo evaluar la resolución del grupo ${grupoId}: ${err.message}`);
+    return { cerradas: [], bloqueadas: [], error: true };
+  }
+}
+
+/**
+ * Resolución de cada parte VIVA del grupo para la vista del admin (R9.5):
+ * `esperando` (renglones en la cola), `bloqueada_por_usuario` (una sesión activa retiene sin
+ * tocar) o `resuelta`. Una parte En_recoleccion ya resuelta tiene `cierre_pendiente: true`
+ * (nadie la cerró todavía o el cierre falló: `bloqueo` trae el motivo si se conoce).
+ * Una parte que ya salió de recolección no tiene resolución.
+ *
+ * @returns {Promise<{resoluciones: Map<string, object|null>, filas: object[]}>} `filas` son
+ *   los renglones mínimos de las partes vivas (se reutilizan para la vista del usuario).
+ */
+export async function resolucionDePartes(grupoId, despachos) {
+  const vivas = vivasDe(despachos);
+  const resoluciones = new Map(despachos.map((d) => [d.id, null]));
+  if (vivas.length === 0) return { resoluciones, filas: [] };
+
+  const { filas, estados } = await leerEstadoDeResolucion(
+    grupoId,
+    vivas.map((d) => d.id),
+  );
+  const porParte = agruparPorParte(filas);
+  for (const d of vivas) {
+    const r = Resolucion.calcularResolucion(porParte.get(d.id) ?? [], estados);
+    const cierrePendiente = d.estado === "En_recoleccion" && r.resuelta && r.total > 0;
+    resoluciones.set(d.id, {
+      estado: r.estado,
+      en_cola: r.en_cola,
+      bloqueada_por: r.bloqueada_por,
+      cierre_pendiente: cierrePendiente,
+      bloqueo: cierrePendiente ? (fallosCierre.get(d.id) ?? null) : null,
+      mensaje: cierrePendiente
+        ? (fallosCierre.get(d.id)?.motivo ?? "Resuelta: lista para cerrar.")
+        : Resolucion.mensajeResolucion(r),
+    });
+  }
+  return { resoluciones, filas };
+}
+
+/**
+ * `contextoPriorizacion` estricto, memoizado en `memo` (un objeto que crea el llamador por
+ * invocación): una transición que necesita la config dos veces la lee una sola. Un error NO se
+ * memoiza (lanza). Sin `memo`, lee siempre.
+ */
+async function contextoEstricto(destino, memo) {
+  if (memo && "ctx" in memo) return memo.ctx;
+  const ctx = await contextoPriorizacion(destino, { estricto: true });
+  if (memo) memo.ctx = ctx;
+  return ctx;
+}
+
+/**
+ * HOOK DE DIFERIDO SIESA / MANIFIESTO (spec R4.5).
+ *
+ * Una parte que todavía tiene renglones sin tocar sin dueño o en manos de una sesión activa
+ * NO debe generar su requisición SIESA ni su manifiesto hasta que se resuelva (R9.2) o el
+ * admin la cierre. Quien emite esos documentos (`cambiarEstado` → Recolectado y
+ * `cargarCamion`) pregunta acá antes de hacerlo.
+ *
+ * Recibe la fila del despacho que el llamador YA tiene (`id`, `grupo_id`, `destino`): un
+ * despacho suelto (sin grupo, caso de Machado) responde sin una sola consulta. Con un id
+ * (string) lee la cabecera.
+ *
+ * FAIL-CLOSED en una parte AGRUPADA de un flujo con priorización: si la config o los renglones /
+ * sesiones no se pueden leer, LANZA 503 (CONFIG_NO_DISPONIBLE / RESOLUCION_NO_DISPONIBLE) y el
+ * llamador no emite el documento: antes que emitir una requisición de una parte que quizá tiene
+ * cola, se frena (reintentar es barato; una requisición de más, no). El fail-open queda solo donde
+ * no hay grupo (`grupo_id` nulo: Machado, legado) o la bandera está APAGADA, que no tocan la cola.
+ *
+ * @param {string|{id: string, grupo_id?: string|null, destino?: string}} parte
+ * @returns {Promise<{resuelta: boolean, motivo?: string}>}
+ * @throws 503 si en una parte agrupada no se puede determinar
+ */
+export async function estadoResolucionParte(parte, { memo } = {}) {
+  const cab = typeof parte === "string" ? await leerCabeceraParte(parte) : parte;
+  if (!cab?.grupo_id) return { resuelta: true };
+  if (getFlujoPorDestino(String(cab.destino ?? "").trim())?.priorizacion !== true) {
+    return { resuelta: true };
+  }
+  // Estricto: un error de config LANZA 503 (no equivale a "bandera apagada").
+  if (!(await contextoEstricto(cab.destino, memo))) return { resuelta: true };
+
+  let r;
+  try {
+    const { filas, estados } = await leerEstadoDeResolucion(cab.grupo_id, [cab.id]);
+    r = Resolucion.calcularResolucion(filas, estados);
+  } catch (err) {
+    console.error(`[priorizacion] no se pudo evaluar la resolución de la parte ${cab.id}: ${err.message}`);
+    throw errorNegocio(
+      503,
+      "No se pudo verificar si la parte tiene productos sin resolver. Reintentá en unos segundos.",
+      "RESOLUCION_NO_DISPONIBLE",
+    );
+  }
+  if (r.resuelta) return { resuelta: true };
+  return {
+    resuelta: false,
+    motivo: `Esta parte todavía tiene productos sin resolver. ${Resolucion.mensajeResolucion(r)}`,
+  };
+}
+
+/** Cabecera mínima de una parte por id; un error de lectura es 503 (no se sabe si está agrupada). */
+async function leerCabeceraParte(id) {
+  try {
+    return await DespachoModel.findParteDeGrupo(id);
+  } catch (err) {
+    console.error(`[priorizacion] no se pudo leer la parte ${id}: ${err.message}`);
+    throw errorNegocio(503, "No se pudo leer la parte. Reintentá en unos segundos.", "RESOLUCION_NO_DISPONIBLE");
+  }
+}
+
+/**
+ * Alcance de la auto-clasificación al pasar a Pendiente_carga (spec R8.1).
+ *
+ * Con la bandera encendida y una parte AGRUPADA de un flujo con priorización, solo se
+ * clasifican los renglones sin tocar de quien declaró terminar (`terminada`); nunca los sin
+ * dueño ni los de una sesión `activa` o `liberada`.
+ *
+ * @param {{id: string, grupo_id?: string|null, destino?: string}} despacho
+ * @returns {Promise<((item: object) => boolean)|null>} predicado de alcance, o `null` =
+ *   comportamiento de siempre (clasificar todo lo sin tocar). Un despacho suelto (Machado,
+ *   Llano sin agrupar) devuelve null SIN consultas. Con la bandera ilegible LANZA 503
+ *   (fail-closed): el llamador deja sin clasificar antes que clasificar de más.
+ */
+export async function alcanceDeClasificacion(despacho, { memo } = {}) {
+  if (!despacho?.grupo_id) return null;
+  if (getFlujoPorDestino(String(despacho.destino ?? "").trim())?.priorizacion !== true) return null;
+  const ctx = await contextoEstricto(despacho.destino, memo);
+  if (!ctx) return null;
+  const estados = Resolucion.estadoPorUsuario(await ColaModel.sesionesDelGrupo(despacho.grupo_id));
+  const clasificables = Resolucion.usuariosClasificables(estados);
+  return (item) => Resolucion.esDeClasificable(item, clasificables);
 }
 
 /* =============================================================================
@@ -382,19 +636,22 @@ export async function solicitarCola(grupoId, { usuario, extra = false } = {}) {
       console.error(`[cola] no se pudo iniciar la parte ${parteId}: ${err.message}`);
     }
   }
-  return { ...r, partes_sin_iniciar: sinIniciar };
+  // R9.2: reclamar también puede dejar resuelta otra parte (p. ej. por un intercambio).
+  return { ...r, partes_sin_iniciar: sinIniciar, resolucion: await evaluarResolucion(grupoId) };
 }
 
 /** "Terminé mi lista": lo que quedó sin tocar se queda con el usuario y se clasifica al cerrar. */
 export async function terminarLista(grupoId, { usuario } = {}) {
   await grupoConContexto(grupoId);
-  return ColaModel.terminar({ grupoId, usuario: nombreDe(usuario) });
+  const r = await ColaModel.terminar({ grupoId, usuario: nombreDe(usuario) });
+  return { ...r, resolucion: await evaluarResolucion(grupoId) };
 }
 
 /** "Finalizó jornada laboral": lo sin tocar vuelve a la cola (con intercambio); nada se clasifica. */
 export async function liberarSesion(grupoId, { usuario } = {}) {
   await grupoConContexto(grupoId);
-  return ColaModel.liberar({ grupoId, usuario: nombreDe(usuario), motivo: "jornada" });
+  const r = await ColaModel.liberar({ grupoId, usuario: nombreDe(usuario), motivo: "jornada" });
+  return { ...r, resolucion: await evaluarResolucion(grupoId) };
 }
 
 /** El admin cierra la sesión de un usuario con la misma semántica que "Finalizó jornada". */
@@ -402,7 +659,8 @@ export async function forzarCierreSesion(grupoId, { usuario, admin } = {}) {
   await grupoConContexto(grupoId);
   const quien = nombreDe(usuario);
   const adminId = nombreDe(admin, "ADMIN_REQUERIDO", "Falta identificar al administrador.");
-  return ColaModel.liberar({ grupoId, usuario: quien, motivo: "forzado", forzadoPor: adminId });
+  const r = await ColaModel.liberar({ grupoId, usuario: quien, motivo: "forzado", forzadoPor: adminId });
+  return { ...r, resolucion: await evaluarResolucion(grupoId) };
 }
 
 /**
@@ -417,12 +675,14 @@ export async function forzarCierreSesion(grupoId, { usuario, admin } = {}) {
  * @param {string} grupoId
  * @param {object[]} partes - despachos del grupo (con `id`, `estado`, `inactivo`)
  * @param {string} usuario
+ * @param {{filas?: object[]}} [lecturas] - renglones mínimos de las partes vivas si el llamador
+ *   ya los leyó (evita releerlos)
  */
-export async function vistaUsuario(ctx, grupoId, partes, usuario) {
+export async function vistaUsuario(ctx, grupoId, partes, usuario, { filas: filasLeidas } = {}) {
   const vivas = vivasDe(partes).map((d) => d.id);
   const [sesion, filas] = await Promise.all([
     ColaModel.sesionDe(grupoId, usuario),
-    ColaModel.leerFilasVivas(vivas),
+    filasLeidas ?? ColaModel.leerFilasVivas(vivas),
   ]);
   const { asignados, pendientes, restantes, grafias } = analizarCola(filas, usuario);
 
@@ -465,4 +725,268 @@ export async function exigeAsignacion(despacho) {
   if (getFlujoPorDestino(String(despacho.destino ?? "").trim())?.priorizacion !== true) return false;
   if (!despacho.grupo_id) return false;
   return (await contextoPriorizacion(despacho.destino, { estricto: true })) != null;
+}
+
+/* =============================================================================
+   Continuación y cierre administrativo de partes y grupos (spec R9.1, R9.3, R9.4; S4b.5/6).
+   Son acciones EXPLÍCITAS del admin: nada de esto corre solo ni por día (R9.1).
+   ============================================================================= */
+
+const nombreAdmin = (admin) => nombreDe(admin, "ADMIN_REQUERIDO", "Falta identificar al administrador.");
+
+/**
+ * Cierra a la fuerza (semántica "Finalizó jornada") la sesión de un usuario. Devuelve lo que
+ * informó `traslados_liberar` ({usuario, a_cola, intercambios, conservados}) o null si no había
+ * sesión activa. OJO: la liberación es de TODO el grupo, no de una parte: lo sin tocar del usuario
+ * en las demás partes también vuelve a la cola (`a_cola` lo cuenta).
+ */
+async function forzarLiberacion(grupoId, usuario, adminId) {
+  const r = await ColaModel.liberar({ grupoId, usuario, motivo: "forzado", forzadoPor: adminId });
+  if (r?.sesion == null) return null;
+  return {
+    usuario,
+    a_cola: Number(r.a_cola ?? 0),
+    intercambios: Number(r.intercambios ?? 0),
+    conservados: Number(r.conservados ?? 0),
+  };
+}
+
+/** Suelta a TODOS los usuarios con sesión activa del grupo (una vez por usuario). @returns {Promise<object[]>} detalle por usuario soltado */
+async function liberarActivos(grupoId, adminId) {
+  const sesiones = await ColaModel.sesionesDelGrupo(grupoId);
+  const liberados = [];
+  const vistos = new Set();
+  for (const s of sesiones.filter((x) => x.estado === "activa")) {
+    const clave = normalizar(s.usuario);
+    if (vistos.has(clave)) continue;
+    vistos.add(clave);
+    const r = await forzarLiberacion(grupoId, s.usuario, adminId);
+    if (r) liberados.push(r);
+  }
+  return liberados;
+}
+
+/**
+ * Admin: pasa lo libre y sin tocar de una parte a una PARTE NUEVA del mismo grupo (continuación).
+ * Es la mitad de "cerrar parte", expuesta sola para que el admin pueda partir sin cerrar.
+ */
+export async function continuarParte(grupoId, parteId, { admin } = {}) {
+  await grupoConContexto(grupoId);
+  nombreAdmin(admin);
+  return DespachoModel.moverAContinuacion(parteId, { grupoId });
+}
+
+/**
+ * Admin "cerrar parte" (R9.3): fuerza el cierre de una parte.
+ *
+ *   1. Suelta a quien RETIENE sin tocar en esta parte (sesiones activas; se repite porque un
+ *      intercambio puede pasar renglones a otro activo). Una sesión `terminada` o `liberada`
+ *      no se toca (lo de la `terminada` se clasifica al cerrar; lo de la `liberada`, nunca).
+ *   2. Pasa lo que quedó en la cola a una continuación (parte nueva en Creado).
+ *   3. Transición a Pendiente_carga por el MISMO `cambiarEstado` (canastillas, clasificación y
+ *      correo). Si falla, el error llega al admin tal cual y la parte queda En_recoleccion.
+ *
+ * En un grupo ya cerrado solo se repite el paso 3 (la cola ya volvió al Borrador).
+ * Es repetible: cada paso es idempotente.
+ *
+ * Antes de soltar a nadie se verifica, en SOLO LECTURA, que la parte tenga algo atendido (un
+ * renglón tocado o retenido por una sesión terminada): una parte vacía -> 409
+ * PARTE_VACIA; una que nadie atendió -> 409 PARTE_SIN_ATENDER, sin efectos secundarios.
+ *
+ * ADVERTENCIA: soltar a un usuario es de TODO el grupo (lo sin tocar suyo en las demás partes
+ * también vuelve a la cola). `liberados_detalle` informa por usuario cuánto volvió (`a_cola`).
+ *
+ * @returns {Promise<{parte: {id: string, estado: string}, liberados: string[],
+ *   liberados_detalle: {usuario: string, a_cola: number, intercambios: number, conservados: number}[],
+ *   continuacion: {despacho: object, movidos: number}|null, resolucion: object}>}
+ */
+export async function cerrarParte(grupoId, parteId, { admin } = {}) {
+  const { grupo } = await grupoConContexto(grupoId);
+  const adminId = nombreAdmin(admin);
+  const partes = await GrupoModel.partesDe([grupoId]);
+  const parte = partes.find((d) => d.id === parteId);
+  if (!parte) throw errorNegocio(404, "La parte no pertenece a este grupo.", "PARTE_NO_EXISTE");
+  if (!ESTADOS_VIVOS.has(parte.estado) || parte.inactivo === true) {
+    throw errorNegocio(
+      409,
+      `La parte está en ${parte.estado}: ya no se puede cerrar desde la cola.`,
+      "PARTE_NO_CERRABLE",
+    );
+  }
+
+  // 0. Solo lectura, ANTES de cualquier efecto: una parte vacía no se cierra, y una que nadie
+  //    atendió tampoco (soltar gente para descubrirlo después dejaba sesiones cerradas en vano).
+  const previa = await leerEstadoDeResolucion(grupoId, [parteId]);
+  if (previa.filas.length === 0) {
+    throw errorNegocio(409, "La parte no tiene productos: no hay nada que cerrar.", "PARTE_VACIA");
+  }
+  if (grupo.estado === "abierto" && !Resolucion.tieneAtencion(previa.filas, previa.estados)) {
+    throw errorNegocio(
+      409,
+      "Nadie atendió esta parte todavía: no hay nada que cerrar. Sus productos vuelven al listado al cerrar el grupo.",
+      "PARTE_SIN_ATENDER",
+    );
+  }
+
+  const liberados = [];
+  const liberadosDetalle = [];
+  let continuacion = null;
+  if (grupo.estado === "abierto") {
+    // 1. Soltar a quien retiene. Cada vuelta suelta al menos a uno (o corta si no hay a quién).
+    const intentados = new Set();
+    for (;;) {
+      const { filas, estados } = await leerEstadoDeResolucion(grupoId, [parteId]);
+      const pendiente = Resolucion.calcularResolucion(filas, estados).bloqueada_por.find(
+        (u) => !intentados.has(normalizar(u)),
+      );
+      if (!pendiente) break;
+      intentados.add(normalizar(pendiente));
+      const r = await forzarLiberacion(grupoId, pendiente, adminId);
+      if (r) {
+        liberados.push(pendiente);
+        liberadosDetalle.push(r);
+      }
+    }
+
+    // 2. La cola de esta parte pasa a una continuación.
+    const cont = await DespachoModel.moverAContinuacion(parteId, { grupoId });
+    if (cont?.origen_sin_atender) {
+      throw errorNegocio(
+        409,
+        "Nadie atendió esta parte todavía: no hay nada que cerrar. Sus productos vuelven al listado al cerrar el grupo.",
+        "PARTE_SIN_ATENDER",
+      );
+    }
+    if (cont?.despacho) continuacion = { despacho: cont.despacho, movidos: cont.movidos };
+  }
+
+  // Una parte Creado con renglones atendidos (el inicio de una reclamación que falló) se inicia.
+  // Si otro la inició / cerró en el medio (carrera) no es un error: el paso 3 dice cómo quedó.
+  if (parte.estado === "Creado") {
+    try {
+      await DespachoModel.iniciarRecoleccion(parteId, null);
+    } catch (err) {
+      if (!esCarreraDeCierre(err)) throw err;
+    }
+  }
+
+  // 3. ¿Resuelta? Si no, se dice por qué (p. ej. un dueño sin sesión conocida).
+  const { filas, estados } = await leerEstadoDeResolucion(grupoId, [parteId]);
+  const r = Resolucion.calcularResolucion(filas, estados);
+  if (!r.resuelta) {
+    throw errorNegocio(
+      409,
+      `La parte sigue sin resolver. ${Resolucion.mensajeResolucion(r)}`,
+      "PARTE_SIN_RESOLVER",
+    );
+  }
+  if (!cerrarParteFn) {
+    throw errorNegocio(503, "El cierre de partes no está disponible.", "CIERRE_NO_DISPONIBLE");
+  }
+  try {
+    await cerrarParteFn(parteId);
+    fallosCierre.delete(parteId);
+  } catch (err) {
+    fallosCierre.set(parteId, {
+      motivo: motivoDeFallo(err),
+      codigo: err?.codigo ?? null,
+      at: new Date().toISOString(),
+    });
+    throw err;
+  }
+
+  // Soltar a alguien pudo dejar resuelta otra parte.
+  return {
+    parte: { id: parteId, estado: "Pendiente_carga" },
+    liberados,
+    liberados_detalle: liberadosDetalle,
+    continuacion,
+    resolucion: await evaluarResolucion(grupoId),
+  };
+}
+
+/**
+ * Admin "cerrar grupo" (R9.1, R9.4) — acción explícita; no hay cierre automático por día.
+ *
+ *   1. Cierra el grupo (puerta atómica: la 047 rechaza reclamar sobre un grupo cerrado).
+ *   2. Suelta a todas las sesiones activas.
+ *   3. Cada parte viva devuelve al Borrador de la ruta lo que nadie reclamó (con su foto). Una
+ *      parte que queda SIN renglones (Creado o En_recoleccion) se borra: no hay requisición en
+ *      blanco.
+ *   4. Las partes En_recoleccion siguen la regla de resolución (R9.2): las resueltas pasan a
+ *      Pendiente_carga por `cambiarEstado`; si falla, quedan y se informan bloqueadas.
+ *
+ * Es idempotente: sobre un grupo ya cerrado repite el barrido (sirve para reintentar un cierre
+ * que se cortó a la mitad) y responde `ya_cerrado: true`.
+ *
+ * El grupo se cierra PRIMERO (nadie puede reclamar después) y recién entonces se suelta a las
+ * sesiones activas: así una sola pasada alcanza. Cada parte se procesa aislada: un error en una
+ * se informa en `partes_con_error` y las demás siguen. Una parte Creado que conserva renglones
+ * se inicia y entra a la resolución; lo que quede sin resolver sale en `partes_sin_resolver`.
+ */
+export async function cerrarGrupo(grupoId, { admin } = {}) {
+  const { grupo } = await grupoConContexto(grupoId);
+  const adminId = nombreAdmin(admin);
+
+  const salida = {
+    grupo,
+    ya_cerrado: grupo.estado !== "abierto",
+    liberados: [],
+    devueltos_a_borrador: 0,
+    borrador_id: null,
+    desajustes_borrador: [],
+    partes_eliminadas: [],
+    partes_cerradas: [],
+    partes_bloqueadas: [],
+    partes_sin_resolver: [],
+    partes_con_error: [],
+  };
+
+  if (grupo.estado === "abierto") {
+    const cerrado = await GrupoModel.cerrar(grupoId);
+    if (cerrado) salida.grupo = cerrado;
+    else salida.ya_cerrado = true; // otro admin lo cerró en el medio
+  }
+  salida.liberados = (await liberarActivos(grupoId, adminId)).map((l) => l.usuario);
+
+  const registrarError = (parteId, err) => {
+    console.error(`[cola] cerrar grupo ${grupoId}: la parte ${parteId} falló: ${err?.message}`);
+    salida.partes_con_error.push({ parte_id: parteId, error: motivoDeFallo(err), codigo: err?.codigo ?? null });
+  };
+
+  const partes = vivasDe(await GrupoModel.partesDe([grupoId]));
+  for (const p of partes) {
+    try {
+      const cab = await DespachoModel.findCabecera(p.id);
+      if (!cab) continue;
+      const dev = await DespachoModel.devolverSinAsignarABorrador(cab);
+      salida.devueltos_a_borrador += dev.movidos;
+      if (dev.borrador_id) salida.borrador_id = dev.borrador_id;
+      salida.desajustes_borrador.push(...(dev.desajustes ?? []).map((d) => ({ parte_id: p.id, ...d })));
+      if (await DespachoModel.eliminarParteVacia(p.id)) {
+        salida.partes_eliminadas.push(p.id);
+        fallosCierre.delete(p.id);
+      } else if (p.estado === "Creado") {
+        // Conserva renglones atendidos: hay que iniciarla para que entre a la resolución.
+        try {
+          await DespachoModel.iniciarRecoleccion(p.id, null);
+        } catch (err) {
+          if (!esCarreraDeCierre(err)) throw err;
+        }
+      }
+    } catch (err) {
+      registrarError(p.id, err);
+    }
+  }
+
+  try {
+    const r = await resolverGrupo(grupoId);
+    salida.partes_cerradas = r.cerradas;
+    salida.partes_bloqueadas = r.bloqueadas;
+    salida.partes_sin_resolver = r.sin_resolver;
+  } catch (err) {
+    // El grupo ya está cerrado y la cola devuelta: no se tumba la respuesta por no poder leer.
+    registrarError(null, err);
+  }
+  return salida;
 }

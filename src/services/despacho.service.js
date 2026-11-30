@@ -280,7 +280,7 @@ export async function descartarListado(id) {
  * pendiente y el cron la reintenta (ver requisicion.service), pero la bodega no
  * se queda trabada esperando a SIESA.
  */
-export async function cambiarEstado(id, estado, firmaData, despachadorId = null) {
+export async function cambiarEstado(id, estado, firmaData, despachadorId = null, { interno = false } = {}) {
   // SIN candado de propiedad, ni siquiera al cerrar (→ Recolectado).
   //
   // Antes el cierre exigía ser el dueño, y eso CONTRADECÍA a `assertPuedeCargar`,
@@ -309,7 +309,45 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null)
   // recolección y la persona lo corrige ahí.
   if (estado === "Pendiente_carga") await ContenedoresService.validarParaFinalizar(id);
 
-  const actualizado = await DespachoModel.updateStatus(id, estado);
+  // GUARDIAS DE LA COLA (spec R4.5, R8.1) — corren con la fila que `updateStatus` YA leyó
+  // (`grupo_id`, `destino`) y ANTES de escribir: si lanzan, la parte no avanza y nada se pierde.
+  // Un despacho suelto (Machado, legado) no cuesta ninguna consulta extra.
+  //
+  //   · `interno` (5.º argumento; NUNCA sale del cuerpo HTTP, el controlador no lo reenvía) es el
+  //     cierre de la propia cola: el cierre automático (R9.2) y «cerrar parte» del admin. Solo ese
+  //     camino puede cerrar una parte sin resolver.
+  //   · Pendiente_carga MANUAL de una parte agrupada sin resolver -> 409 PARTE_SIN_RESOLVER: el
+  //     despachador debe usar «Terminé mi lista» / «Finalizó jornada» (o pedirle al admin que la
+  //     cierre). Si no, se cerraría con lo de la cola (o de una sesión activa) sin contar.
+  //   · Recolectado de una parte sin resolver -> el mismo 409 (antes quedaba sin requisición y sin
+  //     marca de pendiente: se perdía).
+  //   · Pendiente_carga: el ALCANCE de la auto-clasificación (R8.1) se calcula acá. Si la config
+  //     no se puede leer lanza 503 y la parte NO avanza (fail-closed): clasificar de más pone un
+  //     Fantasma a un renglón ajeno.
+  let alcance = null;
+  const actualizado = await DespachoModel.updateStatus(id, estado, {
+    antes: async (actual) => {
+      // La config de priorización se lee UNA vez por invocación (la guardia y el alcance la comparten).
+      const memo = {};
+      if (!interno && (estado === "Pendiente_carga" || estado === "Recolectado") && actual.grupo_id) {
+        const { resuelta, motivo } = await Priorizacion.estadoResolucionParte(actual, { memo });
+        if (!resuelta) {
+          const e = createError(
+            409,
+            `${motivo || "Esta parte todavía tiene productos de la cola sin resolver."} ` +
+              (estado === "Pendiente_carga"
+                ? "Usá «Terminé mi lista» o «Finalizó jornada» para soltar lo que te falta, o pedile al administrador que cierre la parte."
+                : "No se puede cargar el camión hasta que se resuelva."),
+          );
+          e.codigo = "PARTE_SIN_RESOLVER";
+          throw e;
+        }
+      }
+      if (estado === "Pendiente_carga") {
+        alcance = (await Priorizacion.alcanceDeClasificacion(actual, { memo })) ?? null;
+      }
+    },
+  });
 
   // Recién con el estado ya avanzado, persistimos la firma.
   if (firmaData) {
@@ -347,39 +385,54 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null)
         // Un 0 SIN motivo y sin `agotado` es exactamente lo mismo que un null: nadie
         // recolectó ese ítem. Un 0 CON motivo ya lo clasificó una persona y no se
         // toca — la decisión del despachador manda sobre la automática.
-        const pendientes = (despacho.traslados_items || []).filter(
-          (it) =>
-            !it.motivo &&
-            !it.agotado &&
-            (it.cantidad_despachador == null || Number(it.cantidad_despachador) === 0),
-        );
+        //
+        // ALCANCE DE LA COLA (spec R8.1): `alcance` se calculó ANTES de avanzar el estado (ver
+        // arriba). En una parte AGRUPADA con la priorización encendida solo se clasifican los sin
+        // tocar de quien declaró terminar (o varados de una sesión liberada); nunca los de la cola
+        // ni los de una sesión activa. `null` = como siempre (Machado, despachos sueltos y bandera
+        // apagada).
+        let pendientes = [];
         // El tercer motivo del maestro: se recolectó ALGO, pero menos de lo pedido.
         // No depende del stock en vivo (por definición había algo en la góndola), así
         // que se resuelve sin consultar SIESA. Sin esta rama, el flujo llano solo
         // sabía marcar los faltantes totales y los renglones a medias quedaban sin
         // motivo — que es la mitad de los faltantes que ve compras.
+        //
+        // Va en SU PROPIO try y ANTES de los pendientes: un fallo al decidir o clasificar los
+        // pendientes (alcance, stock) nunca debe dejar los parciales sin su motivo.
         const parciales = (despacho.traslados_items || []).filter((it) => {
           if (it.motivo || it.agotado) return false;
           const recogido = Number(it.cantidad_despachador);
           const pedido = Number(it.cantidad_admin) || 0;
           return recogido > 0 && pedido > 0 && recogido < pedido;
         });
-
-        // Escrituras del SISTEMA (sin dueño), acotadas a este despacho igual que
-        // las de una persona.
-        for (const item of parciales) {
-          await ItemModel.updateCantidadDespachador(
-            item.id,
-            Number(item.cantidad_despachador),
-            false,
-            "surtido_parcial",
-            null,
-            null,
-            null,
-            null,
-            id,
-          );
+        try {
+          // Escrituras del SISTEMA (sin dueño), acotadas a este despacho igual que
+          // las de una persona.
+          for (const item of parciales) {
+            await ItemModel.updateCantidadDespachador(
+              item.id,
+              Number(item.cantidad_despachador),
+              false,
+              "surtido_parcial",
+              null,
+              null,
+              null,
+              null,
+              id,
+            );
+          }
+        } catch (err) {
+          console.error(`[despacho] llano ${id}: el surtido parcial no se pudo marcar:`, err.message);
         }
+
+        pendientes = (despacho.traslados_items || []).filter(
+          (it) =>
+            !it.motivo &&
+            !it.agotado &&
+            (it.cantidad_despachador == null || Number(it.cantidad_despachador) === 0) &&
+            (!alcance || alcance(it)),
+        );
 
         if (pendientes.length > 0) {
           const stock = await getStockLote({
@@ -461,14 +514,8 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null)
     //    confirmarAuditoria). Patrón resiliente: marcar 'pendiente' ANTES de
     //    intentar, para que el cron lo levante si esta instancia muere en el envío.
     try {
-      // R4.5: una parte con renglones de la cola sin resolver no emite su requisición
-      // todavía. En S3 el hook siempre dice "resuelta" (no hay cola): ver
-      // `Priorizacion.estadoResolucionParte`.
-      const { resuelta } = await Priorizacion.estadoResolucionParte(id);
-      if (!resuelta) {
-        console.log(`[despacho] ${id}: parte sin resolver, la requisición SIESA queda diferida.`);
-        return actualizado;
-      }
+      // R4.5: una parte sin resolver NO llega acá: `cambiarEstado` la rechaza antes de avanzar
+      // (409 PARTE_SIN_RESOLVER), así que la requisición nunca queda perdida a medias.
       await marcarRequisicionPendiente(id);
       const despacho = await DespachoModel.findById(id);
       // Nunca lanza; { estado, motivo, siesaData?, httpStatus? }
@@ -687,11 +734,14 @@ export async function cargarCamion(
   { despachadorId, firmaData, firmaConductor, pdfBase64 } = {},
 ) {
   // 1. ¿Puede cargar? (existe, no inactivo, está Pendiente_carga y es suyo)
-  await DespachoModel.assertPuedeCargar(despachoId, despachadorId);
+  const guardia = await DespachoModel.assertPuedeCargar(despachoId, despachadorId);
 
   // 1b. R4.5: una parte con renglones de la cola sin resolver no genera su manifiesto
   //     todavía. En S3 el hook siempre dice "resuelta" (no hay cola).
-  const { resuelta, motivo } = await Priorizacion.estadoResolucionParte(despachoId);
+  const { resuelta, motivo } = await Priorizacion.estadoResolucionParte({
+    ...(guardia || {}),
+    id: despachoId,
+  });
   if (!resuelta) {
     const e = createError(
       409,
@@ -712,7 +762,8 @@ export async function cargarCamion(
 
   // 3. Cierre. Acá se dispara todo lo que cuelga de `Recolectado`.
   //    `cambiarEstado` persiste la firma del DESPACHADOR (rol 'despachador').
-  const despacho = await cambiarEstado(despachoId, "Recolectado", firmaData, despachadorId);
+  // La resolución de la parte ya se verificó arriba (1b): `interno` evita repetir la consulta.
+  const despacho = await cambiarEstado(despachoId, "Recolectado", firmaData, despachadorId, { interno: true });
 
   // 3b. Firma del CONDUCTOR — se guarda junto a la del despachador para que la
   //     reimpresión del manifiesto pueda re-estampar ambas. Va DESPUÉS del cierre
@@ -1382,3 +1433,12 @@ export async function generarPlanilla(despachoId, tipo) {
   const buffer = await workbook.xlsx.writeBuffer();
   return buffer;
 }
+
+// Cierre automático de partes de la cola (R9.2): cuando una parte queda resuelta, el servicio de
+// priorización la pasa a Pendiente_carga por ESTE mismo `cambiarEstado` (canastillas, auto-
+// clasificación y correo de cierre incluidos). Se registra acá y no se importa al revés para no
+// cerrar un ciclo de imports. `?.` porque algunos tests mockean el servicio con una lista fija.
+// `interno`: es el cierre de la propia cola, el único que puede cerrar una parte sin resolver.
+Priorizacion.registrarCierreDePartes?.((parteId) =>
+  cambiarEstado(parteId, "Pendiente_carga", null, null, { interno: true }),
+);

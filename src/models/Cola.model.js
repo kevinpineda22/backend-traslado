@@ -122,7 +122,26 @@ export function terminar({ grupoId, usuario }) {
   return llamarRpc("traslados_terminar", { p_grupo: grupoId, p_usuario: usuario });
 }
 
+/**
+ * Pasa a una parte NUEVA (Creado, mismo grupo) lo libre y sin tocar de una parte en
+ * Creado / En_recoleccion (lo asignado a alguien se queda donde está).
+ * @returns {Promise<{despacho: object|null, movidos: number, origen_sin_atender?: boolean}>}
+ */
+export function moverAContinuacion({ grupoId, parteId }) {
+  return llamarRpc("traslados_mover_a_continuacion", { p_grupo: grupoId, p_parte: parteId });
+}
+
 /* ── Lecturas ─────────────────────────────────────────────────────────────── */
+
+/** Todas las sesiones del grupo (cualquier estado). Pocas: una por persona. */
+export async function sesionesDelGrupo(grupoId) {
+  const { data, error } = await supabase
+    .from("traslados_grupo_sesiones")
+    .select("*")
+    .eq("grupo_id", grupoId);
+  if (error) throw new Error(`Error al leer las sesiones del grupo: ${error.message}`);
+  return data || [];
+}
 
 /**
  * La sesión más reciente del usuario en el grupo (cualquier estado), o null.

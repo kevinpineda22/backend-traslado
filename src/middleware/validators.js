@@ -534,13 +534,25 @@ function idParam(req, res, next) {
   next();
 }
 
+/** Middleware: `:parteId` de la ruta debe ser un uuid (400 si no). */
+function parteParam(req, res, next) {
+  const r = z.string().uuid().safeParse(req.params?.parteId);
+  if (!r.success) {
+    return res.status(400).json({ ok: false, error: "El id de la parte no es válido" });
+  }
+  next();
+}
+
 export const validators = {
   idParam,
+  parteParam,
   crearDespacho: validate(crearDespachoSchema),
   publicarParcial: validate(publicarParcialSchema),
   colaSolicitar: validate(colaSolicitarSchema),
   colaUsuario: validate(colaUsuarioSchema),
   colaForzarCierre: validate(colaForzarCierreSchema),
+  // Cerrar parte / cerrar grupo / continuación: solo identifican al admin.
+  colaAdmin: validate(colaForzarCierreSchema),
   cargarCamion: validate(cargarCamionSchema),
   vehiculo: validate(vehiculoSchema),
   conductor: validate(conductorSchema),

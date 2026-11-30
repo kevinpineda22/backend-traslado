@@ -1,5 +1,6 @@
 import { supabase } from "../config/supabase.js";
 import * as ConteoModel from "./RecepcionConteo.model.js";
+import * as ColaModel from "./Cola.model.js";
 
 const TABLE = "traslados_despachos";
 
@@ -272,7 +273,7 @@ export async function create(payload) {
  * Atómico: el UPDATE se ata al estado leído (`.eq("estado", actual.estado)`), así
  * dos cierres concurrentes no pasan los dos — el segundo no matchea y recibe 409.
  */
-export async function updateStatus(id, nuevoEstado, { despachadorId } = {}) {
+export async function updateStatus(id, nuevoEstado, { despachadorId, antes } = {}) {
   const TRANSICIONES = {
     // Borrador = lista en construcción (General y Llano). Su única salida es
     // "Creado" (finalizar el despacho), y la hace `finalizarBorrador`.
@@ -294,7 +295,9 @@ export async function updateStatus(id, nuevoEstado, { despachadorId } = {}) {
   // Leer estado + dueño actuales
   const { data: actual } = await supabase
     .from(TABLE)
-    .select("estado, despachador_id, inactivo")
+    // `id`, `grupo_id` y `destino` viajan en la MISMA consulta: el hook `antes` (guardia de
+    // resolución y alcance de la cola) decide con la fila ya leída, sin una sola consulta más.
+    .select("id, estado, despachador_id, inactivo, grupo_id, destino")
     .eq("id", id)
     .single();
 
@@ -325,6 +328,7 @@ export async function updateStatus(id, nuevoEstado, { despachadorId } = {}) {
     );
     e.statusCode = 409;
     e.expose = true;
+    e.codigo = "TRANSICION_INVALIDA"; // carrera reconocible sin leer el texto (`esCarreraDeCierre`)
     throw e;
   }
 
@@ -339,6 +343,10 @@ export async function updateStatus(id, nuevoEstado, { despachadorId } = {}) {
     e.expose = true;
     throw e;
   }
+
+  // Guardias del llamador que necesitan la fila leída (ver `cambiarEstado`). Van DESPUÉS de validar
+  // la transición y ANTES de escribir: si lanzan, el estado no avanza.
+  if (antes) await antes(actual);
 
   // UPDATE atómico: atado al estado leído (cierra la ventana TOCTOU) y, si se
   // exige dueño, también al despachador_id.
@@ -398,6 +406,7 @@ export async function updateStatus(id, nuevoEstado, { despachadorId } = {}) {
     const e = new Error("El despacho cambió de estado o de dueño mientras se cerraba");
     e.statusCode = 409;
     e.expose = true;
+    e.codigo = "ESTADO_CAMBIADO";
     throw e;
   }
   return data;
@@ -511,7 +520,9 @@ export async function assertPuedeRecolectar(id, despachadorId) {
 export async function assertPuedeCargar(id, despachadorId) {
   const { data: d, error } = await supabase
     .from(TABLE)
-    .select("estado, despachador_id, inactivo")
+    // `id`, `grupo_id` y `destino` viajan en la MISMA consulta: `cargarCamion` los usa para
+    // saber si la parte está resuelta (R4.5) sin leer nada más (un despacho suelto no cuesta nada).
+    .select("id, estado, despachador_id, inactivo, grupo_id, destino")
     .eq("id", id)
     .single();
 
@@ -615,6 +626,8 @@ export async function iniciarRecoleccion(id, despachadorId, { sinGrupo = false }
   );
   err.statusCode = 409;
   err.expose = true;
+  // Un inactivo no es una carrera: solo "ya la tomó otro" lleva el código de carrera.
+  if (!actual?.inactivo) err.codigo = "PARTE_YA_TOMADA";
   return Promise.reject(err);
 }
 
@@ -2116,6 +2129,20 @@ export async function findCabecera(id) {
   return data;
 }
 
+/**
+ * Lo mínimo para saber si una parte pertenece a un grupo: `{id, estado, destino, grupo_id, inactivo}`
+ * o null si no existe. Lo usa el diferido SIESA/manifiesto (R4.5) cuando solo tiene un id.
+ */
+export async function findParteDeGrupo(id) {
+  const { data, error } = await supabase
+    .from(TABLE)
+    .select("id, estado, destino, grupo_id, inactivo")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(`Error al obtener la parte: ${error.message}`);
+  return data;
+}
+
 /** Ata un despacho a un grupo de publicación (046). Un `Creado` no pierde nada por esto. */
 export async function asignarGrupo(id, grupoId) {
   const { error } = await supabase.from(TABLE).update({ grupo_id: grupoId }).eq("id", id);
@@ -2382,4 +2409,219 @@ export async function publicarParcial(cab, itemIds, grupoId) {
   const restantes = errQuedan ? 1 : quedan?.length || 0;
 
   return { despacho: parte, movidos, restantes };
+}
+
+/* =============================================
+   CONTINUACIÓN Y CIERRE DE LA COLA (S4b.5 y S4b.6)
+   ============================================= */
+
+function errorConCodigo(status, mensaje, codigo) {
+  const e = errorHttp(status, mensaje);
+  e.codigo = codigo;
+  return e;
+}
+
+/**
+ * CONTINUACIÓN — pasa a una parte NUEVA (Creado, mismo grupo) lo libre y sin tocar de una
+ * parte en Creado / En_recoleccion. Envoltorio de `traslados_mover_a_continuacion` (047): corre
+ * en una transacción bajo el mismo lock del grupo que reclamar/liberar/publicar, así que no se
+ * entrelaza con ellos. Lo asignado a alguien se queda donde está.
+ *
+ * No hay camino JS de respaldo: sin la 047 responde 503 COLA_NO_DISPONIBLE (lo mapea `Cola.model`).
+ *
+ * @param {string} parteId
+ * @param {{grupoId?: string}} [opts] - si el llamador ya conoce el grupo se evita leer la parte
+ * @returns {Promise<{despacho: object|null, movidos: number, origen_sin_atender?: boolean}>}
+ *   `despacho: null` = nada que mudar; `origen_sin_atender` = nadie atendió la parte, no se muda
+ * @throws 404 PARTE_NO_EXISTE, 409 PARTE_SIN_GRUPO / PARTE_NO_CONTINUABLE / PARTE_OTRO_GRUPO /
+ *   GRUPO_NO_ABIERTO, 503 COLA_NO_DISPONIBLE
+ */
+export async function moverAContinuacion(parteId, { grupoId } = {}) {
+  let grupo = grupoId;
+  if (!grupo) {
+    const parte = await findParteDeGrupo(parteId);
+    if (!parte) throw errorConCodigo(404, "La parte no existe.", "PARTE_NO_EXISTE");
+    if (!parte.grupo_id) {
+      throw errorConCodigo(409, "La parte no pertenece a un grupo de publicación.", "PARTE_SIN_GRUPO");
+    }
+    grupo = parte.grupo_id;
+  }
+  return ColaModel.moverAContinuacion({ grupoId: grupo, parteId });
+}
+
+/** El Borrador abierto de la ruta (solo el id), o null. */
+async function idBorradorDeRuta(origen, destino) {
+  const { data, error } = await supabase
+    .from(TABLE)
+    .select("id")
+    .eq("estado", "Borrador")
+    .eq("origen", origen)
+    .eq("destino", destino)
+    .maybeSingle();
+  if (error) throw new Error(`Error al buscar el listado en curso: ${error.message}`);
+  return data?.id ?? null;
+}
+
+/**
+ * Id del Borrador abierto de la ruta, creándolo si no existe (`creado` dice si lo creó esta
+ * llamada). Dos admins a la vez: el índice único parcial rechaza al segundo (23505) y acá se relee
+ * el ganador (que NO cuenta como creado).
+ * @returns {Promise<{id: string, creado: boolean}>}
+ */
+async function obtenerOCrearBorradorDeRuta(cab) {
+  const existente = await idBorradorDeRuta(cab.origen, cab.destino);
+  if (existente) return { id: existente, creado: false };
+  const { data, error } = await supabase
+    .from(TABLE)
+    .insert({
+      flujo: cab.flujo || "llano",
+      origen: cab.origen,
+      destino: cab.destino,
+      criterios: cab.criterios,
+      admin_id: cab.admin_id,
+      despachador_id: null,
+      estado: "Borrador",
+    })
+    .select("id")
+    .single();
+  if (!error) return { id: data.id, creado: true };
+  if (error.code === "23505") {
+    const ganador = await idBorradorDeRuta(cab.origen, cab.destino);
+    if (ganador) return { id: ganador, creado: false };
+  }
+  throw new Error(`Error al crear el listado en curso: ${error.message}`);
+}
+
+/** Borra un Borrador SIN renglones (el que esta llamada creó y no llegó a usar). Best-effort. */
+async function borrarBorradorVacio(id) {
+  const { data: alguno, error } = await supabase.from("traslados_items").select("id").eq("despacho_id", id).limit(1);
+  if (error || alguno?.length) return false;
+  const { error: errDel } = await supabase.from(TABLE).delete().eq("id", id).eq("estado", "Borrador");
+  return !errDel;
+}
+
+/**
+ * Agrupa unidades (`{ids: string[]}`) en lotes de hasta `TANDA_PUBLICAR` ids SIN partir ninguna:
+ * una unidad con más ids que la tanda viaja sola en su propio lote.
+ */
+function enTandasDeUnidades(unidades) {
+  const lotes = [];
+  let actual = [];
+  for (const u of unidades) {
+    if (actual.length > 0 && actual.length + u.ids.length > TANDA_PUBLICAR) {
+      lotes.push(actual);
+      actual = [];
+    }
+    actual.push(u);
+  }
+  if (actual.length > 0) lotes.push(actual);
+  return lotes;
+}
+
+/**
+ * CIERRE DE GRUPO — devuelve al Borrador de la ruta lo que NADIE reclamó de una parte: los
+ * productos sin dueño y sin tocar. Un producto con presentaciones se muda ENTERO o no se muda
+ * (mismo criterio que `traslados_mover_a_continuacion`): los lotes se arman por unidad
+ * (despacho, producto) y nunca parten una. Las filas viajan con su foto (bucket, clase,
+ * stock_destino, stock_seguridad...) y salen LIMPIAS: sin cantidad, motivo, agotado ni dueño.
+ *
+ * La escritura es condicional (el filtro es el predicado de `esMovibleAParte2` más
+ * `asignado_a IS NULL`, evaluado por la base al escribir; un motivo '' cuenta como sin motivo,
+ * igual que en JS): una fila que alguien alcanzó a reclamar o tocar entre la lectura y la
+ * escritura NO se mueve. Como no hay transacción entre lotes, se VERIFICA por unidad que se
+ * movieron todas las filas pedidas y los desajustes se devuelven en `desajustes`.
+ * Si no hay nada que mudar (o no se pudo mudar nada) no queda ningún Borrador nuevo.
+ *
+ * @param {{id: string, flujo?: string, origen: string, destino: string, criterios?: any, admin_id?: string|null}} parte
+ * @returns {Promise<{movidos: number, borrador_id: string|null,
+ *   desajustes: {codigo_item: string, esperadas: number, movidas: number}[]}>}
+ */
+export async function devolverSinAsignarABorrador(parte) {
+  const filas = await ColaModel.leerFilasVivas([parte.id]);
+  const porProducto = new Map();
+  for (const f of filas) {
+    if (!porProducto.has(f.codigo_item)) porProducto.set(f.codigo_item, []);
+    porProducto.get(f.codigo_item).push(f);
+  }
+  const unidades = [];
+  for (const [codigo_item, unidad] of porProducto) {
+    if (unidad.every((f) => !f.asignado_a && esMovibleAParte2(f))) {
+      unidades.push({ codigo_item, ids: unidad.map((f) => f.id) });
+    }
+  }
+  if (unidades.length === 0) return { movidos: 0, borrador_id: null, desajustes: [] };
+
+  const { id: borradorId, creado } = await obtenerOCrearBorradorDeRuta(parte);
+  const CAMBIOS = {
+    despacho_id: borradorId,
+    recolectado_por: null,
+    cantidad_despachador: null,
+    cantidad_suelta: null,
+    motivo: null,
+    agotado: false,
+    asignado_a: null,
+    asignado_at: null,
+  };
+  let movidos = 0;
+  const desajustes = [];
+  try {
+    for (const lote of enTandasDeUnidades(unidades)) {
+      // Mismo predicado que `esMovibleAParte2` en PostgREST (ver `dividirEnPartes`). Dos `.or()`
+      // se combinan con AND; `motivo.eq.` (vacío) iguala al motivo '' que JS trata como ausente.
+      const { data, error } = await supabase
+        .from("traslados_items")
+        .update(CAMBIOS)
+        .eq("despacho_id", parte.id)
+        .in("id", lote.flatMap((u) => u.ids))
+        .is("asignado_a", null)
+        .or("motivo.is.null,motivo.eq.")
+        .not("agotado", "is", true)
+        .or("cantidad_despachador.is.null,cantidad_despachador.eq.0")
+        .select("id");
+      if (error) throw new Error(`Error al devolver los productos al listado: ${error.message}`);
+      const movidasIds = new Set((data || []).map((r) => r.id));
+      movidos += movidasIds.size;
+      for (const u of lote) {
+        const movidas = u.ids.filter((id) => movidasIds.has(id)).length;
+        if (movidas !== u.ids.length) {
+          desajustes.push({ codigo_item: u.codigo_item, esperadas: u.ids.length, movidas });
+        }
+      }
+    }
+  } catch (err) {
+    // Si ESTA llamada creó el Borrador y un lote falló, no se deja un Borrador vacío huérfano
+    // (si algún lote previo ya movió filas, `borrarBorradorVacio` no lo toca). El error original manda.
+    if (creado) await borrarBorradorVacio(borradorId).catch(() => {});
+    throw err;
+  }
+  if (movidos === 0 && creado) {
+    await borrarBorradorVacio(borradorId);
+    return { movidos: 0, borrador_id: null, desajustes };
+  }
+  return { movidos, borrador_id: borradorId, desajustes };
+}
+
+/**
+ * Borra una parte SIN renglones (Creado o En_recoleccion). Al cerrar un grupo, una parte que
+ * quedó vacía no debe seguir existiendo: generaría una requisición SIESA en blanco. Nunca borra
+ * una parte con renglones (arrastraría el trabajo) ni una que ya pasó de recolección.
+ * @returns {Promise<boolean>} true si se borró
+ */
+export async function eliminarParteVacia(id) {
+  const { data: alguno, error: errItems } = await supabase
+    .from("traslados_items")
+    .select("id")
+    .eq("despacho_id", id)
+    .limit(1);
+  if (errItems) throw new Error(`Error al verificar la parte: ${errItems.message}`);
+  if (alguno?.length) return false;
+  const { data, error } = await supabase
+    .from(TABLE)
+    .delete()
+    .eq("id", id)
+    .in("estado", ["Creado", "En_recoleccion"])
+    .select("id")
+    .maybeSingle();
+  if (error) throw new Error(`Error al borrar la parte vacía: ${error.message}`);
+  return Boolean(data);
 }

@@ -18,4 +18,21 @@ router.post(
   GruposController.forzarCierre,
 );
 
+// Cierre administrativo (S4b.5 / S4b.6): acciones explícitas del admin.
+router.post(
+  "/:id/partes/:parteId/cerrar",
+  validators.idParam,
+  validators.parteParam,
+  validators.colaAdmin,
+  GruposController.cerrarParte,
+);
+router.post(
+  "/:id/partes/:parteId/continuacion",
+  validators.idParam,
+  validators.parteParam,
+  validators.colaAdmin,
+  GruposController.continuarParte,
+);
+router.post("/:id/cerrar", validators.idParam, validators.colaAdmin, GruposController.cerrarGrupo);
+
 export default router;

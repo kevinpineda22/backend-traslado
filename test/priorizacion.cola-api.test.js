@@ -38,6 +38,9 @@ before(async () => {
     terminarLista: registrar("terminarLista"),
     liberarSesion: registrar("liberarSesion"),
     forzarCierreSesion: registrar("forzarCierreSesion"),
+    cerrarParte: registrar("cerrarParte"),
+    cerrarGrupo: registrar("cerrarGrupo"),
+    continuarParte: registrar("continuarParte"),
     obtenerRevision: async () => [],
   });
   mockModulo("../src/services/grupos.service.js", {
@@ -157,7 +160,55 @@ test("un error del servicio se delega a next (errorHandler arma el JSON con su c
 
 test("GET /:id sigue pasando ?usuario= al servicio", async () => {
   await correr(Controller.obtener, { params: { id: GRUPO }, query: { usuario: "ana@x.com" } });
-  assert.deepEqual(llamadas[0], { nombre: "obtenerGrupo", args: [GRUPO, { usuario: "ana@x.com" }] });
+  assert.deepEqual(llamadas[0], {
+    nombre: "obtenerGrupo",
+    args: [GRUPO, { usuario: "ana@x.com", resolucion: false }],
+  });
+});
+
+test("GET /:id?resolucion=1 (admin) pide la resolución de cada parte; cualquier otro valor no", async () => {
+  await correr(Controller.obtener, { params: { id: GRUPO }, query: { resolucion: "1" } });
+  await correr(Controller.obtener, { params: { id: GRUPO }, query: { resolucion: "true" } });
+  await correr(Controller.obtener, { params: { id: GRUPO }, query: { resolucion: "no" } });
+  assert.deepEqual(
+    llamadas.map((l) => l.args[1].resolucion),
+    [true, true, false],
+  );
+});
+
+/* ── Cierre administrativo (S4b.5 / S4b.6) ───────────────────────────────── */
+
+const PARTE = "b0000000-0000-4000-8000-000000000001";
+
+test("parteParam: :parteId debe ser un uuid (400 si no)", async () => {
+  const ok = await correr(validators.parteParam, { params: { parteId: PARTE } });
+  assert.equal(ok.siguio, true);
+  const mal = await correr(validators.parteParam, { params: { parteId: "x" } });
+  assert.equal(mal.status, 400);
+  assert.equal(mal.siguio, false);
+});
+
+test("cerrarParte / continuarParte: grupo y parte de la URL, admin del body", async () => {
+  const a = await correr(Controller.cerrarParte, {
+    params: { id: GRUPO, parteId: PARTE },
+    body: { admin: "adm@x.com" },
+  });
+  await correr(Controller.continuarParte, { params: { id: GRUPO, parteId: PARTE }, body: { admin: "adm@x.com" } });
+  assert.deepEqual(llamadas[0], { nombre: "cerrarParte", args: [GRUPO, PARTE, { admin: "adm@x.com" }] });
+  assert.deepEqual(llamadas[1], { nombre: "continuarParte", args: [GRUPO, PARTE, { admin: "adm@x.com" }] });
+  assert.deepEqual(a.body, { ok: true, data: { hecho: "cerrarParte" } });
+});
+
+test("cerrarGrupo: grupo de la URL, admin del body", async () => {
+  const s = await correr(Controller.cerrarGrupo, { params: { id: GRUPO }, body: { admin: "adm@x.com" } });
+  assert.deepEqual(llamadas[0], { nombre: "cerrarGrupo", args: [GRUPO, { admin: "adm@x.com" }] });
+  assert.equal(s.body.ok, true);
+});
+
+test("cerrarParte: un error del servicio se delega a next", async () => {
+  falla = Object.assign(new Error("sin resolver"), { statusCode: 409, codigo: "PARTE_SIN_RESOLVER", expose: true });
+  const s = await correr(Controller.cerrarParte, { params: { id: GRUPO, parteId: PARTE }, body: { admin: "a" } });
+  assert.equal(s.error.codigo, "PARTE_SIN_RESOLVER");
 });
 
 /* ── Rutas ───────────────────────────────────────────────────────────────── */
@@ -178,6 +229,18 @@ test("rutas: cada endpoint existe con idParam + su validador", () => {
     ["post", "/:id/cola/liberar", validators.colaUsuario, Controller.liberar],
     ["post", "/:id/sesiones/:usuario/forzar-cierre", validators.colaForzarCierre, Controller.forzarCierre],
   ];
+  const conParte = [
+    ["post", "/:id/partes/:parteId/cerrar", Controller.cerrarParte],
+    ["post", "/:id/partes/:parteId/continuacion", Controller.continuarParte],
+  ];
+  for (const [metodo, ruta, handler] of conParte) {
+    const r = buscar(metodo, ruta);
+    assert.ok(r, `${metodo} ${ruta}`);
+    assert.deepEqual(r.pasos, [validators.idParam, validators.parteParam, validators.colaAdmin, handler], ruta);
+  }
+  const cg = buscar("post", "/:id/cerrar");
+  assert.ok(cg, "post /:id/cerrar");
+  assert.deepEqual(cg.pasos, [validators.idParam, validators.colaAdmin, Controller.cerrarGrupo]);
   for (const [metodo, ruta, validador, handler] of esperadas) {
     const r = buscar(metodo, ruta);
     assert.ok(r, `${metodo} ${ruta}`);
