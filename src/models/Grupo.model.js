@@ -1,0 +1,114 @@
+import { supabase } from "../config/supabase.js";
+
+/* =============================================
+   Grupos de publicación de Llano (migración 046).
+
+   Un grupo junta los despachos (partes) que el admin publica desde un mismo
+   borrador a lo largo del día. Hay UN grupo `abierto` por ruta (origen, destino):
+   lo garantiza el índice único parcial `idx_grupos_abierto_unico`. Solo se toca con
+   la bandera `priorizacion.activa` encendida.
+   ============================================= */
+
+const TABLE = "traslados_grupos";
+
+// Códigos de PostgREST/Postgres de "la tabla no existe" (la 046 no se corrió).
+const TABLA_AUSENTE = new Set(["42P01", "PGRST205"]);
+const UNIQUE_VIOLATION = "23505";
+
+export async function buscarAbierto({ origen, destino }) {
+  const { data, error } = await supabase
+    .from(TABLE)
+    .select("*")
+    .eq("origen", origen)
+    .eq("destino", destino)
+    .eq("estado", "abierto")
+    .maybeSingle();
+  if (error) throw new Error(`Error al buscar el grupo abierto: ${error.message}`);
+  return data;
+}
+
+/**
+ * Devuelve el grupo abierto de la ruta, creándolo si no existe.
+ *
+ * Dos admins publicando a la vez: los dos ven "no hay grupo" y los dos intentan
+ * insertar. El índice único parcial rechaza el segundo con 23505 y acá se relee el
+ * ganador, así que los dos terminan en el MISMO grupo sin que haya que serializarlos.
+ */
+export async function obtenerOCrearAbierto({ flujo, origen, destino }) {
+  const existente = await buscarAbierto({ origen, destino });
+  if (existente) return existente;
+
+  const { data, error } = await supabase
+    .from(TABLE)
+    .insert({ flujo: flujo || "llano", origen, destino, estado: "abierto" })
+    .select()
+    .single();
+  if (!error) return data;
+
+  if (error.code === UNIQUE_VIOLATION) {
+    const ganador = await buscarAbierto({ origen, destino });
+    if (ganador) return ganador;
+  }
+  throw new Error(`Error al crear el grupo de publicación: ${error.message}`);
+}
+
+/** Cierra un grupo. Es una acción explícita del admin (S4); no hay cierre automático. */
+export async function cerrar(id) {
+  const { data, error } = await supabase
+    .from(TABLE)
+    .update({ estado: "cerrado", cerrado_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("estado", "abierto")
+    .select()
+    .maybeSingle();
+  if (error) throw new Error(`Error al cerrar el grupo: ${error.message}`);
+  return data;
+}
+
+/** Un grupo por id, o null (también si la tabla no existe todavía). */
+export async function findById(id) {
+  const { data, error } = await supabase.from(TABLE).select("*").eq("id", id).maybeSingle();
+  if (error) {
+    if (TABLA_AUSENTE.has(error.code)) return null;
+    throw new Error(`Error al obtener el grupo: ${error.message}`);
+  }
+  return data;
+}
+
+/**
+ * Grupos de un destino, los más nuevos primero. [] si la tabla no existe todavía
+ * (046 sin correr): el monitor es informativo y no debe romperse por eso.
+ */
+export async function listar({ destino, limite = 30 }) {
+  const { data, error } = await supabase
+    .from(TABLE)
+    .select("*")
+    .eq("destino", destino)
+    .order("created_at", { ascending: false })
+    .limit(limite);
+  if (error) {
+    if (TABLA_AUSENTE.has(error.code)) {
+      console.warn(`[priorizacion] falta la tabla ${TABLE}: correr sql/046`);
+      return [];
+    }
+    throw new Error(`Error al listar los grupos: ${error.message}`);
+  }
+  return data || [];
+}
+
+/**
+ * Partes (despachos) de uno o varios grupos, con los ítems mínimos para calcular el
+ * avance. Una sola consulta para todos los grupos pedidos.
+ */
+export async function partesDe(grupoIds) {
+  if (!grupoIds?.length) return [];
+  const { data, error } = await supabase
+    .from("traslados_despachos")
+    .select(
+      "id, grupo_id, estado, siesa_estado, siesa_error, siesa_docto, publicado_at, created_at, " +
+        "traslados_items(id, cantidad_despachador, motivo, agotado)",
+    )
+    .in("grupo_id", grupoIds);
+  if (error) throw new Error(`Error al leer las partes del grupo: ${error.message}`);
+  return data || [];
+}

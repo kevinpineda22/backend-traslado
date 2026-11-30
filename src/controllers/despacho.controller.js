@@ -1,4 +1,5 @@
 import * as DespachoService from "../services/despacho.service.js";
+import * as GruposService from "../services/grupos.service.js";
 import * as DespachadorModel from "../models/Despachador.model.js";
 import { SEDES } from "../config/flujos.js";
 
@@ -313,6 +314,25 @@ export async function finalizarListado(req, res, next) {
       { universo: req.body?.universo },
     );
     res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/despachos/listado/:id/publicar-parcial
+ * Body: { itemIds: uuid[], universo?: { [bucket]: n } }
+ * Publica los renglones elegidos como un despacho nuevo del grupo abierto de la ruta;
+ * el borrador queda abierto. 201 → { despacho, grupo, movidos, revision }.
+ * 409 PRIORIZACION_INACTIVA con la bandera apagada o fuera de Llano.
+ */
+export async function publicarParcial(req, res, next) {
+  try {
+    const data = await GruposService.publicarParcial(req.params.id, {
+      itemIds: req.body.itemIds,
+      universo: req.body.universo,
+    });
+    res.status(201).json({ ok: true, data });
   } catch (error) {
     next(error);
   }

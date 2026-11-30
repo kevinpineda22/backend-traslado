@@ -51,6 +51,22 @@ const crearDespachoSchema = z.object({
 });
 
 
+// Publicar por partes (priorización de Llano): ids de los renglones del borrador que se
+// publican y, opcional, el universo por bucket (mismo contrato y mismo acotamiento que
+// en `crearDespachoSchema`).
+const publicarParcialSchema = z.object({
+  itemIds: z
+    .array(z.string().uuid("itemIds debe ser una lista de uuid"))
+    .min(1, "Seleccioná al menos un producto")
+    .max(5000),
+  universo: z
+    .record(
+      z.string().regex(/^[1-9]$/, "bucket debe ser 1..9"),
+      z.number().int().nonnegative().max(UNIVERSO_MAX),
+    )
+    .optional(),
+});
+
 // Esquema para cambio de estado
 const cambiarEstadoSchema = z.object({
   estado: z.enum([
@@ -485,8 +501,19 @@ const conductorSchema = z.object({
   ciudad: z.string().optional(),
 });
 
+/** Middleware: `:id` de la ruta debe ser un uuid (400 si no, en vez de un 500 de Postgres). */
+function idParam(req, res, next) {
+  const r = z.string().uuid().safeParse(req.params?.id);
+  if (!r.success) {
+    return res.status(400).json({ ok: false, error: "El id no es válido" });
+  }
+  next();
+}
+
 export const validators = {
+  idParam,
   crearDespacho: validate(crearDespachoSchema),
+  publicarParcial: validate(publicarParcialSchema),
   cargarCamion: validate(cargarCamionSchema),
   vehiculo: validate(vehiculoSchema),
   conductor: validate(conductorSchema),

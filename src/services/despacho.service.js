@@ -21,6 +21,7 @@ import { fichaDeItem } from "./siesa.service.js";
 // Namespace: la foto de priorización y la revisión de buckets (solo Llano, solo con la
 // bandera encendida). Con la bandera apagada ninguna función de acá toca la base.
 import * as Priorizacion from "./priorizacion.service.js";
+import * as GruposService from "./grupos.service.js";
 // Namespace a propósito, no import con nombre: los tests de recepción y
 // contenedores mockean siesa.service.js con una lista fija de exports, y un import
 // con nombre que el mock no trae hace fallar el import del servicio ENTERO (se
@@ -230,7 +231,16 @@ export async function finalizarListado(id, despachadorId = null, { universo } = 
   // Publicado: se mide qué buckets revisó el admin (Llano con priorización activa).
   // Los ítems ya traen su bucket, estampado cuando entraron al listado.
   const ctx = await Priorizacion.contextoPriorizacion(despacho.destino);
-  await Priorizacion.registrarRevision(ctx, { despachoId: id, destino: despacho.destino, universo });
+  // Llano con priorización: lo que quedaba en el borrador es la última parte del grupo
+  // abierto. Se une SIN cerrarlo: otras partes (o un nuevo borrador) pueden seguir llegando.
+  const grupoId = ctx ? await GruposService.unirAlGrupoAbierto(despacho) : null;
+  if (grupoId) despacho.grupo_id = grupoId;
+  await Priorizacion.registrarRevision(ctx, {
+    despachoId: id,
+    destino: despacho.destino,
+    universo,
+    grupoId,
+  });
   return despacho;
 }
 
@@ -451,6 +461,14 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null)
     //    confirmarAuditoria). Patrón resiliente: marcar 'pendiente' ANTES de
     //    intentar, para que el cron lo levante si esta instancia muere en el envío.
     try {
+      // R4.5: una parte con renglones de la cola sin resolver no emite su requisición
+      // todavía. En S3 el hook siempre dice "resuelta" (no hay cola): ver
+      // `Priorizacion.estadoResolucionParte`.
+      const { resuelta } = await Priorizacion.estadoResolucionParte(id);
+      if (!resuelta) {
+        console.log(`[despacho] ${id}: parte sin resolver, la requisición SIESA queda diferida.`);
+        return actualizado;
+      }
       await marcarRequisicionPendiente(id);
       const despacho = await DespachoModel.findById(id);
       // Nunca lanza; { estado, motivo, siesaData?, httpStatus? }
@@ -578,7 +596,27 @@ export async function dividirEnPartes(id) {
   // recalcula los topes). O sea: el despachador no puede cerrar la recolección
   // con una canastilla a medio declarar — que es donde la integridad importaba.
   // Lo único que cambió es que ya no bloquea una operación que no la ensucia.
-  return DespachoModel.dividirEnPartes(id);
+  //
+  // PARTES AGRUPADAS (priorización de Llano, 046): una parte de un grupo de publicación
+  // no se divide con este camino. Con la bandera encendida la forma de cerrar una parte
+  // es "cerrar parte" (S4), que sabe de la cola y de las sesiones; partirla acá dejaría
+  // ítems asignados a alguien dentro de un despacho que ya no es el suyo. Con la bandera
+  // apagada (rollback) sí se permite: la parte 2 hereda el grupo y se limpia la
+  // asignación, para no dejar fantasmas si se vuelve a encender.
+  // Sin grupo no se consulta nada extra: el camino de siempre es idéntico.
+  const grupoId = despacho.grupo_id ?? null;
+  if (grupoId) {
+    const ctx = await Priorizacion.contextoPriorizacion(despacho.destino);
+    if (ctx) {
+      const e = createError(
+        409,
+        "Esta parte pertenece a un grupo de publicación: cerrala con \"Cerrar parte\" en vez de enviarla por partes.",
+      );
+      e.codigo = "USAR_CERRAR_PARTE";
+      throw e;
+    }
+  }
+  return DespachoModel.dividirEnPartes(id, { grupoId, limpiarAsignacion: Boolean(grupoId) });
 }
 
 /**
@@ -622,6 +660,18 @@ export async function cargarCamion(
 ) {
   // 1. ¿Puede cargar? (existe, no inactivo, está Pendiente_carga y es suyo)
   await DespachoModel.assertPuedeCargar(despachoId, despachadorId);
+
+  // 1b. R4.5: una parte con renglones de la cola sin resolver no genera su manifiesto
+  //     todavía. En S3 el hook siempre dice "resuelta" (no hay cola).
+  const { resuelta, motivo } = await Priorizacion.estadoResolucionParte(despachoId);
+  if (!resuelta) {
+    const e = createError(
+      409,
+      motivo || "Esta parte todavía tiene productos de la cola sin resolver: no se puede cargar el camión.",
+    );
+    e.codigo = "PARTE_SIN_RESOLVER";
+    throw e;
+  }
 
   // 2. Manifiesto — idempotente ante un reintento del cierre.
   let doc = await ManifiestoModel.porDespacho(despachoId);

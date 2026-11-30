@@ -117,7 +117,7 @@ function sanearUniverso(universo) {
  *
  * @returns {Promise<{bucket:number, pct:number, revisado:boolean}[]>}
  */
-export async function registrarRevision(ctx, { despachoId, destino, universo, items }) {
+export async function registrarRevision(ctx, { despachoId, destino, universo, items, grupoId = null }) {
   if (!ctx) return [];
   const uni = sanearUniverso(universo);
   if (uni.size === 0) return [];
@@ -145,7 +145,7 @@ export async function registrarRevision(ctx, { despachoId, destino, universo, it
       const revisado = pct >= ctx.config.umbralRevision - 1e-9;
       filas.push({
         destino,
-        grupo_id: null,
+        grupo_id: grupoId,
         despacho_id: despachoId,
         bucket,
         universo: total,
@@ -188,4 +188,27 @@ export async function obtenerRevision(destino, { ahora = new Date() } = {}) {
       : null;
     return { bucket, ultimaRevision, referencia, diasSinRevision };
   });
+}
+
+/**
+ * HOOK DE DIFERIDO SIESA / MANIFIESTO (spec R4.5) — se activa en S4.
+ *
+ * Regla de negocio: una parte que todavía tiene renglones de la cola sin asignar y sin
+ * tocar NO debe generar su requisición SIESA ni su manifiesto hasta que "se resuelva"
+ * (R9.2) o el admin la cierre. Quien emite esos documentos (`cambiarEstado` → Recolectado
+ * y `cargarCamion`) pregunta acá antes de hacerlo.
+ *
+ * EN S3 NO HAY COLA (no existe `asignado_a`), así que toda parte está resuelta por
+ * definición y la función devuelve siempre `{ resuelta: true }`: el comportamiento es
+ * idéntico al de antes. S4 reemplaza el cuerpo por la evaluación real (renglones sin tocar
+ * sin dueño o en manos de una sesión `activa`) sin tocar a los llamadores.
+ *
+ * Contrato para S4: devolver `{ resuelta: false, motivo }` mantiene la parte sin
+ * requisición/manifiesto; nunca debe lanzar (ante la duda, `resuelta: true`).
+ *
+ * @param {string} _despachoId
+ * @returns {Promise<{resuelta: boolean, motivo?: string}>}
+ */
+export async function estadoResolucionParte(_despachoId) {
+  return { resuelta: true };
 }

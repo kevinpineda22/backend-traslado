@@ -19,6 +19,14 @@ router.get("/manifiestos", DespachoController.listarManifiestosCtrl);
 router.get("/listado", DespachoController.obtenerListado);
 router.post("/listado", validators.crearDespacho, DespachoController.agregarAlListado);
 router.post("/listado/:id/finalizar", DespachoController.finalizarListado);
+// Priorización de Llano: publica ítems seleccionados como una parte nueva del grupo
+// abierto, sin cerrar el borrador (requiere priorizacion.activa).
+router.post(
+  "/listado/:id/publicar-parcial",
+  validators.idParam,
+  validators.publicarParcial,
+  DespachoController.publicarParcial,
+);
 // Inverso de finalizar: devuelve un "Creado" a "Borrador" para seguir sumándole
 // productos. Solo mientras nadie empezó a recolectar.
 router.post("/listado/:id/reabrir", DespachoController.reabrirListado);

@@ -3,6 +3,15 @@ import * as ConteoModel from "./RecepcionConteo.model.js";
 
 const TABLE = "traslados_despachos";
 
+/**
+ * Qué columnas opcionales de las migraciones de priorización ya existen en la base.
+ * `asignacion` = `traslados_items.asignado_a` / `asignado_at` (migración 047, etapa S4).
+ * Hasta que la 047 esté aplicada y el código de la cola la use, ninguna escritura puede
+ * mencionarlas: PostgREST rechaza una columna inexistente. S4 lo pone en true.
+ * Es un objeto (y no una constante) para que los tests puedan simular la etapa S4.
+ */
+export const capacidades = { asignacion: false };
+
 // Estados finales: el traslado ya se cerró (el stock se movió / no aplica).
 const ESTADOS_FINALES = ["Auditado", "Rechazado", "Recibido_con_inconsistencia"];
 
@@ -765,9 +774,15 @@ const NO_PARTIBLES = ["Borrador", "Creado"];
  * contados (con su cantidad adentro) sin que nadie lo notara.
  *
  * @param {string} id - despacho a dividir
+ * @param {object} [opts]
+ * @param {string|null} [opts.grupoId] - grupo de publicación (046) del despacho, si lo
+ *   tiene: la parte 2 lo hereda. Sin grupo no se escribe la columna (046 puede no existir).
+ * @param {boolean} [opts.limpiarAsignacion] - además limpia `asignado_a`/`asignado_at` (047)
+ *   de lo que se muda, para no dejar ítems asignados a alguien en un despacho ajeno. Solo
+ *   se pide para partes agrupadas y solo vale si `capacidades.asignacion` está activo.
  * @returns {Promise<{ despacho: object, parte2: object, movidos: number }>}
  */
-export async function dividirEnPartes(id) {
+export async function dividirEnPartes(id, { grupoId = null, limpiarAsignacion = false } = {}) {
   const { data: cab } = await supabase
     .from(TABLE)
     .select("estado, origen, destino, flujo, criterios, admin_id, inactivo, parte_num")
@@ -877,6 +892,8 @@ export async function dividirEnPartes(id) {
       parte_de: id,
       // Si ya era una parte 2, la siguiente es la 3: dividir puede pasar de nuevo.
       parte_num: (Number(cab.parte_num) || 1) + 1,
+      // Si el despacho venía de un grupo de publicación (046), la parte 2 sigue en él.
+      ...(grupoId ? { grupo_id: grupoId } : {}),
     })
     .select()
     .single();
@@ -906,6 +923,9 @@ export async function dividirEnPartes(id) {
     cantidad_suelta: null,
     motivo: null,
     agotado: false,
+    // Una parte agrupada puede tener ítems asignados a un usuario (cola de la 047): lo que
+    // se muda deja de pertenecerle. La columna no existe hasta S4 (`capacidades.asignacion`).
+    ...(limpiarAsignacion && capacidades.asignacion ? { asignado_a: null, asignado_at: null } : {}),
   };
 
   let movidos = null;
@@ -2053,4 +2073,219 @@ export async function marcarAlertaEnviada(id, campoAlerta) {
     .update({ [campoAlerta]: new Date().toISOString() })
     .eq("id", id);
   if (error) console.error(`[alertas] no se pudo marcar ${campoAlerta} en ${id}:`, error.message);
+}
+
+/* =============================================
+   PUBLICAR POR PARTES (priorización de Llano, migración 046)
+   ============================================= */
+
+/**
+ * Cabecera mínima de un despacho, sin ítems ni firmas. La usa el servicio de grupos
+ * para decidir (destino, estado) antes de tocar nada. null si no existe.
+ */
+export async function findCabecera(id) {
+  const { data, error } = await supabase
+    .from(TABLE)
+    .select("id, estado, flujo, origen, destino, criterios, admin_id, inactivo")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(`Error al obtener el despacho: ${error.message}`);
+  return data;
+}
+
+/** Ata un despacho a un grupo de publicación (046). Un `Creado` no pierde nada por esto. */
+export async function asignarGrupo(id, grupoId) {
+  const { error } = await supabase.from(TABLE).update({ grupo_id: grupoId }).eq("id", id);
+  if (error) throw new Error(`Error al asignar el grupo al despacho: ${error.message}`);
+}
+
+function errorHttp(status, mensaje) {
+  const e = new Error(mensaje);
+  e.statusCode = status;
+  e.expose = true;
+  return e;
+}
+
+const TANDA_PUBLICAR = 50;
+
+function enTandas(ids) {
+  const lotes = [];
+  for (let i = 0; i < ids.length; i += TANDA_PUBLICAR) lotes.push(ids.slice(i, i + TANDA_PUBLICAR));
+  return lotes;
+}
+
+/**
+ * Cuántos de los `itemIds` siguen en el despacho `despachoId` (el borrador). El servicio lo
+ * usa ANTES de abrir un grupo: así un pedido con ids viejos se rechaza sin dejar nada creado.
+ */
+export async function contarPresentes(despachoId, itemIds) {
+  let presentes = 0;
+  for (const lote of enTandas(itemIds)) {
+    const { data, error } = await supabase
+      .from("traslados_items")
+      .select("id")
+      .eq("despacho_id", despachoId)
+      .in("id", lote);
+    if (error) throw new Error(`Error al leer los ítems del borrador: ${error.message}`);
+    presentes += data?.length || 0;
+  }
+  return presentes;
+}
+
+/**
+ * PUBLICAR PARCIAL — saca ítems del borrador y los publica como un despacho nuevo.
+ *
+ * Cada publicación es su propio despacho (Creado, sin dueño → al pool), con su
+ * requisición SIESA y su manifiesto, pero ligado al `grupoId` para que el despachador
+ * lo vea junto con las demás partes. El borrador queda abierto y editable.
+ *
+ * POR QUÉ SE MUEVEN LAS FILAS EN VEZ DE COPIARLAS
+ * Igual que `dividirEnPartes`: se reapunta `despacho_id`, así la foto del ítem (stock,
+ * consumo, sugerido, peso, clase y bucket) viaja intacta.
+ *
+ * NINGÚN ÍTEM EN DOS PARTES
+ * El UPDATE es condicional (`despacho_id = borrador`): lo que otro admin ya se llevó en
+ * el medio no cumple la condición y no se mueve. Cada fila sale del borrador exactamente
+ * una vez, gane quien gane la carrera. No se valida por id leído sino al escribir.
+ *
+ * ATOMICIDAD (límite conocido): PostgREST no permite "mover solo si el borrador sigue en
+ * Borrador" en una sola sentencia. Se cerca (UPDATE condicional) y además se RE-VERIFICA el
+ * estado del borrador antes de cada tanda, abortando y deshaciendo si cambió. Queda una
+ * ventana de milisegundos entre esa lectura y el UPDATE; el cierre completo llega con la
+ * función PG con lock por grupo de S4a.2 (`traslados_publicar_parcial`), que reemplaza este
+ * camino sin cambiar el contrato.
+ *
+ * ORDEN: primero se verifica que haya algo que mover (no se crea una parte para
+ * descubrir después que estaba vacía), luego se cerca el borrador (sigue en Borrador),
+ * se crea la parte y recién ahí se mueven las filas. Si algo falla o no se movió nada,
+ * se deshace y la parte vacía se borra. NUNCA se borra una parte si no se pudo devolver lo
+ * que ya tenía: borrarla arrastraría sus ítems (pérdida de datos).
+ *
+ * @param {object} cab - cabecera del borrador (ver `findCabecera`), ya validada
+ * @param {string[]} itemIds - ítems a publicar
+ * @param {string} grupoId - grupo abierto al que se une la parte
+ * @returns {Promise<{ despacho: object, movidos: object[], restantes: number }>} movidos =
+ *   filas `{id, codigo_item, bucket, clase}` que efectivamente pasaron a la parte;
+ *   restantes = ítems que quedan en el borrador (0 = se publicó el listado completo)
+ */
+export async function publicarParcial(cab, itemIds, grupoId) {
+  const lotes = enTandas(itemIds);
+
+  // 1. ¿Algo de lo pedido sigue en el borrador?
+  if ((await contarPresentes(cab.id, itemIds)) === 0) {
+    throw errorHttp(
+      422,
+      "Ninguno de los productos seleccionados está en el listado: ya se publicaron o se quitaron.",
+    );
+  }
+
+  // 2. Cerca: el borrador tiene que seguir siendo borrador (si lo finalizaron o lo
+  //    descartaron en el medio, publicar una parte sobre él no tiene sentido).
+  const ahora = new Date().toISOString();
+  const { data: sigue, error: errCerca } = await supabase
+    .from(TABLE)
+    .update({ updated_at: ahora })
+    .eq("id", cab.id)
+    .eq("estado", "Borrador")
+    .eq("inactivo", false)
+    .select("id")
+    .maybeSingle();
+  if (errCerca) throw new Error(`Error al verificar el listado: ${errCerca.message}`);
+  if (!sigue) {
+    throw errorHttp(409, "El listado cambió mientras se publicaba (alguien lo finalizó o lo descartó). No se publicó nada.");
+  }
+
+  // 3. La parte nace Creado y SIN dueño: va al pool, como cualquier publicación.
+  const { data: parte, error: errCab } = await supabase
+    .from(TABLE)
+    .insert({
+      flujo: cab.flujo || "llano",
+      origen: cab.origen,
+      destino: cab.destino,
+      criterios: cab.criterios,
+      admin_id: cab.admin_id,
+      despachador_id: null,
+      estado: "Creado",
+      disponible_at: ahora,
+      publicado_at: ahora,
+      grupo_id: grupoId,
+    })
+    .select()
+    .single();
+  if (errCab) throw new Error(`Error al crear la parte: ${errCab.message}`);
+
+  /**
+   * Deshace: devuelve al borrador lo ya movido y borra la parte. Si NO se puede devolver, la
+   * parte se CONSERVA (con sus ítems) y se avisa con su id: borrarla los destruiría.
+   */
+  const deshacer = async (movidos) => {
+    if (movidos.length) {
+      const { error: errRestaurar } = await supabase
+        .from("traslados_items")
+        .update({ despacho_id: cab.id })
+        .eq("despacho_id", parte.id);
+      if (errRestaurar) {
+        console.error(
+          `[grupos] no se pudieron devolver ${movidos.length} ítem(s) de la parte ${parte.id} al borrador ${cab.id}: ${errRestaurar.message}`,
+        );
+        throw errorHttp(
+          500,
+          `No se pudo completar la publicación y tampoco devolver los productos al listado. ` +
+            `Se conservó la parte ${parte.id} con sus productos: avisá a sistemas.`,
+        );
+      }
+    }
+    await supabase.from(TABLE).delete().eq("id", parte.id);
+  };
+
+  // 4. Mover las filas — escritura condicional por tanda.
+  const movidos = [];
+  for (const lote of lotes) {
+    // Re-verificar que el borrador no se finalizó/reabrió desde la cerca (ver ATOMICIDAD).
+    const { data: aun, error: errEstado } = await supabase
+      .from(TABLE)
+      .select("estado")
+      .eq("id", cab.id)
+      .maybeSingle();
+    if (errEstado || aun?.estado !== "Borrador") {
+      await deshacer(movidos);
+      if (errEstado) throw new Error(`Error al verificar el listado: ${errEstado.message}`);
+      throw errorHttp(
+        409,
+        "El listado cambió mientras se publicaba (alguien lo finalizó o lo reabrió). No se publicó nada.",
+      );
+    }
+
+    const { data, error } = await supabase
+      .from("traslados_items")
+      .update({ despacho_id: parte.id })
+      .eq("despacho_id", cab.id)
+      .in("id", lote)
+      .select("id, codigo_item, bucket, clase");
+    if (error) {
+      await deshacer(movidos);
+      throw new Error(`Error al mover los productos a la parte: ${error.message}`);
+    }
+    movidos.push(...(data || []));
+  }
+
+  if (!movidos.length) {
+    await deshacer(movidos);
+    throw errorHttp(
+      409,
+      "Los productos seleccionados se publicaron en otra parte mientras tanto. No se creó ninguna parte nueva.",
+    );
+  }
+
+  // 5. ¿Quedó algo en el borrador? (0 = se publicó el listado completo). El borrador vacío
+  //    NO se borra: borrarlo arrastraría a un ítem que otro admin agregue justo ahora, y un
+  //    borrador vacío es inofensivo (el panel lo trata como "sin listado" y se reutiliza).
+  const { data: quedan, error: errQuedan } = await supabase
+    .from("traslados_items")
+    .select("id")
+    .eq("despacho_id", cab.id)
+    .limit(1);
+  const restantes = errQuedan ? 1 : quedan?.length || 0;
+
+  return { despacho: parte, movidos, restantes };
 }
