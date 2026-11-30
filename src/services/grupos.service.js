@@ -249,19 +249,24 @@ export async function listarGrupos(destino) {
 /**
  * Vista agrupada de un grupo: un solo traslado con el avance y el estado SIESA de cada parte.
  *
- * `usuario` se acepta desde ya (el contrato de S4 es `?usuario=`) pero en S3 no cambia nada:
- * todavía no existe la cola por usuario, así que cada parte se trabaja como el despacho
- * normal que es. S4 agrega `items` (los del usuario), `sesion` y `cola`.
+ * Con `usuario` (`?usuario=`) agrega la vista de su cola (S4b): `items` (SOLO los renglones
+ * asignados a él en partes vivas, sin distinguir mayúsculas), `sesion` ({estado, cupo,
+ * asignados, pendientes}) y `cola` ({restantes}). Sin `usuario` la respuesta es la de S3.
  */
-export async function obtenerGrupo(id, { usuario: _usuario } = {}) {
+export async function obtenerGrupo(id, { usuario } = {}) {
   const grupo = await GrupoModel.findById(id);
   if (!grupo) throw createError(404, "Grupo no encontrado");
   // Con la bandera apagada los despachos del grupo son despachos normales: el grupo no
   // se expone (R1.3).
-  const ctx = await Priorizacion.contextoPriorizacion(grupo.destino);
+  // Con `usuario` (la vista de la cola) un error de config es 503, no un falso "no existe".
+  const conUsuario = typeof usuario === "string" && usuario.trim() !== "";
+  const ctx = await Priorizacion.contextoPriorizacion(grupo.destino, { estricto: conUsuario });
   if (!ctx) throw createError(404, "Grupo no encontrado");
 
   const despachos = await GrupoModel.partesDe([id]);
   const partes = partesOrdenadas(despachos);
-  return { grupo, partes, resumen: resumenDe(partes) };
+  const vista = { grupo, partes, resumen: resumenDe(partes) };
+  const nombre = typeof usuario === "string" ? usuario.trim() : "";
+  if (!nombre) return vista;
+  return { ...vista, ...(await Priorizacion.vistaUsuario(ctx, id, despachos, nombre)) };
 }

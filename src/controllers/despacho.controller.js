@@ -468,6 +468,8 @@ export async function abandonar(req, res, next) {
  * Registrar la recolección de un item por el despachador.
  * Body: { items: [{ id, cantidad, agotado? }], despachador_id? }
  * Resp: { ok, data: [renglones escritos], conflictos: [...], fuera_de_despacho: [...] }
+ * Cada conflicto: { item_id, dueno, error, codigo } con codigo RENGLON_TOMADO (ya lo contó otra
+ * persona) o ASIGNADO_A_OTRO (cola por usuario: asignado a otro o sin asignar).
  *
  * UN RENGLÓN AJENO NO PUEDE TUMBAR EL LOTE: el front sincroniza de a tandas (ver
  * useRecoleccionOffline) y reintenta el mismo lote si falla. Si un choque de

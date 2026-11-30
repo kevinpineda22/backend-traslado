@@ -1,0 +1,535 @@
+import { test, mock, before, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { crearBD } from "./helpers/fakeSupabase.js";
+
+/* =============================================================================
+   Servicios de la cola por usuario (S4b.1): solicitar (+40), terminar, liberar,
+   forzar-cierre y la vista del usuario en `GET /grupos/:id?usuario=`.
+
+   Todo detrás de la bandera `priorizacion.activa` y Llano (R1.2, R5.x). Las funciones PG
+   se simulan con `bd.rpcs`; sus reglas de asignación se prueban en SQL (047_cola_checks).
+   ============================================================================= */
+
+const LLANO = "00401";
+const MACHADO = "01201";
+const GRUPO = "c0000000-0000-4000-8000-000000000001";
+const GRUPO_MACHADO = "c0000000-0000-4000-8000-000000000002";
+const P1 = "p0000000-0000-4000-8000-000000000001"; // En_recoleccion
+const P2 = "p0000000-0000-4000-8000-000000000002"; // Creado
+const P3 = "p0000000-0000-4000-8000-000000000003"; // Recolectado (no viva)
+
+let bd;
+let configPriorizacion;
+let configFalla;
+let Priorizacion;
+let GruposService;
+let DespachoModel;
+
+function mockModulo(ruta, exportaciones) {
+  const mayor = Number(process.versions.node.split(".")[0]);
+  mock.module(ruta, mayor >= 24 ? { exports: exportaciones } : { namedExports: exportaciones });
+}
+
+before(async () => {
+  mockModulo("../src/config/supabase.js", {
+    supabase: { from: (t) => bd.supabase.from(t), rpc: (n, a) => bd.supabase.rpc(n, a) },
+  });
+  mockModulo("../src/models/Config.model.js", {
+    obtener: async () => ({
+      llano: { A: 1, B: 3, C: 5 },
+      machado: { A: 2, B: 4, C: 6 },
+      general: { periodoCubrimiento: null },
+    }),
+    obtenerPriorizacion: async () => {
+      if (configFalla) throw new Error("db caída");
+      return configPriorizacion;
+    },
+  });
+  Priorizacion = await import("../src/services/priorizacion.service.js");
+  GruposService = await import("../src/services/grupos.service.js");
+  DespachoModel = await import("../src/models/Despacho.model.js");
+});
+
+const items = () => bd.tablas.traslados_items;
+const rpcs = (n) => bd.log.filter((l) => l.rpc === n);
+const despacho = (id) => bd.tablas.traslados_despachos.find((d) => d.id === id);
+
+let n = 0;
+function fila(despachoId, codigo, over = {}) {
+  n += 1;
+  return {
+    id: `a0000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
+    despacho_id: despachoId,
+    codigo_item: codigo,
+    descripcion: `Producto ${codigo}`,
+    bucket: 5,
+    consumo_destino: 1,
+    cantidad_despachador: null,
+    motivo: null,
+    agotado: false,
+    asignado_a: null,
+    ...over,
+  };
+}
+
+beforeEach(() => {
+  n = 0;
+  configFalla = false;
+  bd = crearBD({
+    traslados_despachos: [],
+    traslados_items: [],
+    traslados_grupos: [],
+    traslados_grupo_sesiones: [],
+  });
+  bd.defaults.traslados_grupos = { cerrado_at: null };
+  configPriorizacion = {
+    activa: true,
+    activadaAt: "2026-11-01T10:00:00.000Z",
+    diasRotacion: 8,
+    umbralRevision: 0.3,
+    cupoInicial: 100,
+    cupoExtra: 30,
+    riesgo: { veces: 3, ventana: 5 },
+  };
+  bd.tablas.traslados_grupos.push(
+    { id: GRUPO, flujo: "llano", origen: "00301", destino: LLANO, estado: "abierto", created_at: "2026-11-30T08:00:00Z" },
+    { id: GRUPO_MACHADO, flujo: "machado", origen: "00301", destino: MACHADO, estado: "abierto", created_at: "2026-11-30T08:00:00Z" },
+  );
+  const parte = (id, estado, over = {}) => ({
+    id,
+    grupo_id: GRUPO,
+    flujo: "llano",
+    origen: "00301",
+    destino: LLANO,
+    estado,
+    inactivo: false,
+    despachador_id: null,
+    publicado_at: `2026-11-30T0${id.endsWith("1") ? 8 : id.endsWith("2") ? 9 : 7}:00:00Z`,
+    ...over,
+  });
+  bd.tablas.traslados_despachos.push(
+    parte(P1, "En_recoleccion"),
+    parte(P2, "Creado"),
+    parte(P3, "Recolectado"),
+  );
+});
+
+async function rechaza(promesa, status, codigo) {
+  await assert.rejects(promesa, (e) => {
+    assert.equal(e.statusCode, status, e.message);
+    if (codigo) assert.equal(e.codigo, codigo);
+    return true;
+  });
+}
+
+const respuestaReclamar = (over = {}) => ({
+  sesion: { id: "s1", usuario: "Ana@x.com", estado: "activa", cupo: 100 },
+  cupo: 100,
+  en_uso: 2,
+  nuevas_unidades: 2,
+  nuevos_renglones: 2,
+  partes_tocadas: [P1, P2],
+  cola_restante: 7,
+  ...over,
+});
+
+/* ── Compuerta: bandera + Llano ──────────────────────────────────────────── */
+
+test("bandera apagada: solicitar/terminar/liberar/forzar -> 409 PRIORIZACION_INACTIVA y no llaman a la base", async () => {
+  configPriorizacion = { ...configPriorizacion, activa: false };
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana" }), 409, "PRIORIZACION_INACTIVA");
+  await rechaza(Priorizacion.terminarLista(GRUPO, { usuario: "ana" }), 409, "PRIORIZACION_INACTIVA");
+  await rechaza(Priorizacion.liberarSesion(GRUPO, { usuario: "ana" }), 409, "PRIORIZACION_INACTIVA");
+  await rechaza(
+    Priorizacion.forzarCierreSesion(GRUPO, { usuario: "ana", admin: "adm" }),
+    409,
+    "PRIORIZACION_INACTIVA",
+  );
+  assert.equal(bd.log.filter((l) => l.rpc).length, 0);
+});
+
+test("grupo de Machado (sin la capacidad): 409 PRIORIZACION_INACTIVA aunque la bandera esté encendida", async () => {
+  await rechaza(
+    Priorizacion.solicitarCola(GRUPO_MACHADO, { usuario: "ana" }),
+    409,
+    "PRIORIZACION_INACTIVA",
+  );
+  assert.equal(bd.log.filter((l) => l.rpc).length, 0);
+});
+
+test("grupo inexistente -> 404; grupo cerrado -> 409 GRUPO_CERRADO sin llamar a la función", async () => {
+  await rechaza(Priorizacion.solicitarCola("c0000000-0000-4000-8000-0000000000ff", { usuario: "ana" }), 404);
+  bd.tablas.traslados_grupos.find((g) => g.id === GRUPO).estado = "cerrado";
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana" }), 409, "GRUPO_CERRADO");
+  assert.equal(rpcs("traslados_reclamar").length, 0);
+});
+
+test("usuario vacío o en blanco -> 400 USUARIO_VACIO", async () => {
+  for (const usuario of [undefined, "", "   "]) {
+    await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario }), 400, "USUARIO_VACIO");
+    await rechaza(Priorizacion.terminarLista(GRUPO, { usuario }), 400, "USUARIO_VACIO");
+    await rechaza(Priorizacion.liberarSesion(GRUPO, { usuario }), 400, "USUARIO_VACIO");
+  }
+  assert.equal(bd.log.filter((l) => l.rpc).length, 0);
+});
+
+/* ── solicitar ───────────────────────────────────────────────────────────── */
+
+test("solicitar: los cupos salen de la config (no del cliente) y extra solo suma con extra=true", async () => {
+  items().push(fila(P1, "Q9")); // algo libre en la cola (si no, +40 daria COLA_VACIA)
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: " Ana@x.com " });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "Ana@x.com", extra: true });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "Ana@x.com", extra: "yes" });
+  const args = rpcs("traslados_reclamar").map((l) => l.args);
+  assert.deepEqual(args[0], {
+    p_grupo: GRUPO,
+    p_usuario: "Ana@x.com",
+    p_cupo_inicial: 100,
+    p_cupo_extra: 30,
+    p_extra: false,
+  });
+  assert.equal(args[1].p_extra, true);
+  assert.equal(args[2].p_extra, false, "solo el booleano true cuenta");
+});
+
+test("solicitar: pasa Creado -> En_recoleccion en cada parte tocada, sin dueño de despacho", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "Ana@x.com" });
+  assert.equal(despacho(P2).estado, "En_recoleccion");
+  assert.ok(despacho(P2).recoleccion_iniciada_at, "estampa el hito de inicio");
+  assert.equal(despacho(P2).despachador_id, null, "una parte agrupada no tiene dueño único");
+  assert.equal(despacho(P1).estado, "En_recoleccion", "la que ya estaba en recolección no cambia");
+  assert.equal(despacho(P1).recoleccion_iniciada_at, undefined, "no se re-estampa el hito");
+  assert.deepEqual(r.partes_sin_iniciar, []);
+  assert.equal(r.cola_restante, 7);
+  assert.equal(r.nuevas_unidades, 2);
+  assert.equal(r.sesion.usuario, "Ana@x.com");
+});
+
+test("solicitar sin nada nuevo (cola vacía): 200 con lista vacía, no toca partes", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({
+    data: respuestaReclamar({ nuevas_unidades: 0, nuevos_renglones: 0, partes_tocadas: [], cola_restante: 0 }),
+    error: null,
+  });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana" });
+  assert.equal(r.nuevos_renglones, 0);
+  assert.equal(despacho(P2).estado, "Creado");
+});
+
+test("solicitar: si una parte no se puede iniciar (inactiva) se informa en partes_sin_iniciar y no se pierde la asignación", async () => {
+  despacho(P2).inactivo = true;
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana" });
+  assert.deepEqual(r.partes_sin_iniciar, [P2]);
+  assert.equal(despacho(P2).estado, "Creado");
+});
+
+test("solicitar: el error de negocio de la función PG se propaga con su código (terminada -> 409)", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({
+    data: null,
+    error: { code: "P0001", message: "TRASLADOS_SESION_TERMINADA" },
+  });
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana" }), 409, "SESION_TERMINADA");
+});
+
+/* ── terminar / liberar / forzar ─────────────────────────────────────────── */
+
+test("terminar: devuelve el resumen de la función", async () => {
+  bd.rpcs.traslados_terminar = async () => ({
+    data: { sesion: { estado: "terminada" }, sin_tocar: 4, asignados: 9 },
+    error: null,
+  });
+  const r = await Priorizacion.terminarLista(GRUPO, { usuario: "Ana@x.com" });
+  assert.equal(r.sin_tocar, 4);
+  assert.deepEqual(rpcs("traslados_terminar")[0].args, { p_grupo: GRUPO, p_usuario: "Ana@x.com" });
+});
+
+test("liberar (jornada): motivo 'jornada' y sin forzado_por", async () => {
+  bd.rpcs.traslados_liberar = async () => ({
+    data: { sesion: { estado: "liberada" }, a_cola: 3, intercambios: 1, conservados: 2 },
+    error: null,
+  });
+  const r = await Priorizacion.liberarSesion(GRUPO, { usuario: "Ana@x.com" });
+  assert.equal(r.a_cola, 3);
+  assert.deepEqual(rpcs("traslados_liberar")[0].args, {
+    p_grupo: GRUPO,
+    p_usuario: "Ana@x.com",
+    p_motivo: "jornada",
+    p_forzado_por: null,
+  });
+});
+
+test("forzar cierre: motivo 'forzado' con el admin; sin admin -> 400 ADMIN_REQUERIDO", async () => {
+  bd.rpcs.traslados_liberar = async () => ({ data: { sesion: null, a_cola: 0 }, error: null });
+  await Priorizacion.forzarCierreSesion(GRUPO, { usuario: "ana@x.com", admin: "adm@x.com" });
+  assert.deepEqual(rpcs("traslados_liberar")[0].args, {
+    p_grupo: GRUPO,
+    p_usuario: "ana@x.com",
+    p_motivo: "forzado",
+    p_forzado_por: "adm@x.com",
+  });
+  await rechaza(Priorizacion.forzarCierreSesion(GRUPO, { usuario: "ana" }), 400, "ADMIN_REQUERIDO");
+  await rechaza(Priorizacion.forzarCierreSesion(GRUPO, { usuario: "ana", admin: "  " }), 400, "ADMIN_REQUERIDO");
+  assert.equal(rpcs("traslados_liberar").length, 1);
+});
+
+/* ── Vista del usuario ───────────────────────────────────────────────────── */
+
+function sembrarVista() {
+  const t = items();
+  // Ana (grafías distintas) tiene 3 productos vivos: A1 (2 filas, una contada), A2, A3 (en P2).
+  t.push(
+    fila(P1, "A1", { asignado_a: "Ana@x.com", bucket: 2, consumo_destino: 9, cantidad_despachador: 3 }),
+    fila(P1, "A1", { asignado_a: "Ana@x.com", bucket: 2, consumo_destino: 9 }),
+    fila(P1, "A2", { asignado_a: "ana@X.com", bucket: 1, consumo_destino: 5 }),
+    fila(P2, "A3", { asignado_a: "Ana@x.com", bucket: 1, consumo_destino: 8 }),
+    // De otra persona.
+    fila(P1, "B1", { asignado_a: "beto@x.com" }),
+    // Cola libre: 2 productos (Q1 con dos presentaciones) y 1 unidad con una fila tocada (no libre).
+    fila(P1, "Q1"),
+    fila(P1, "Q1"),
+    fila(P2, "Q2"),
+    fila(P1, "Z1", { cantidad_despachador: 2 }),
+    fila(P1, "Z1"),
+    // Parte que ya no está viva: no cuenta ni se muestra.
+    fila(P3, "V1", { asignado_a: "Ana@x.com" }),
+    fila(P3, "V2"),
+  );
+  bd.tablas.traslados_grupo_sesiones.push({
+    id: "s1",
+    grupo_id: GRUPO,
+    usuario: "Ana@x.com",
+    estado: "activa",
+    cupo: 100,
+    abierta_at: "2026-11-30T09:00:00Z",
+  });
+}
+
+test("vista del usuario: solo sus renglones (sin distinguir mayúsculas), ordenados por prioridad, de partes vivas", async () => {
+  sembrarVista();
+  const v = await GruposService.obtenerGrupo(GRUPO, { usuario: "ANA@x.com" });
+  assert.deepEqual(
+    v.items.map((i) => `${i.codigo_item}:${i.despacho_id === P1 ? "p1" : "p2"}`),
+    ["A3:p2", "A2:p1", "A1:p1", "A1:p1"],
+  );
+  assert.ok(v.items.every((i) => i.asignado_a.toLowerCase() === "ana@x.com"));
+  assert.ok(v.items.every((i) => i.descripcion), "filas completas (no solo ids)");
+  assert.deepEqual(v.sesion, { estado: "activa", cupo: 100, asignados: 3, pendientes: 3 });
+  // Q1 y Q2 son libres; Z1 tiene una fila tocada: la unidad no se reclama.
+  assert.deepEqual(v.cola, { restantes: 2 });
+  assert.ok(v.grupo && v.partes && v.resumen, "conserva el contrato de S3");
+});
+
+test("vista: 'pendientes' cuenta unidades con algo sin tocar; una unidad toda contada no es pendiente", async () => {
+  sembrarVista();
+  // A2 queda contado completo.
+  items().find((i) => i.codigo_item === "A2").cantidad_despachador = 4;
+  const v = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(v.sesion.asignados, 3);
+  assert.equal(v.sesion.pendientes, 2);
+});
+
+test("vista: usuario sin sesión -> estado null, cupo inicial de la config, nada asignado", async () => {
+  sembrarVista();
+  const v = await GruposService.obtenerGrupo(GRUPO, { usuario: "nuevo@x.com" });
+  assert.deepEqual(v.items, []);
+  assert.deepEqual(v.sesion, { estado: null, cupo: 100, asignados: 0, pendientes: 0 });
+  assert.deepEqual(v.cola, { restantes: 2 });
+});
+
+test("vista: sesión terminada/liberada se refleja en el estado", async () => {
+  sembrarVista();
+  bd.tablas.traslados_grupo_sesiones[0].estado = "terminada";
+  const v = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(v.sesion.estado, "terminada");
+});
+
+test("vista SIN usuario: contrato de S3 intacto (sin items/sesion/cola ni lecturas de la cola)", async () => {
+  sembrarVista();
+  bd.log.length = 0;
+  const v = await GruposService.obtenerGrupo(GRUPO);
+  assert.deepEqual(Object.keys(v).sort(), ["grupo", "partes", "resumen"]);
+  assert.equal(
+    bd.log.some((l) => l.tabla === "traslados_grupo_sesiones"),
+    false,
+  );
+});
+
+test("vista: PARIDAD con esMovibleAParte2 — lo 'sin tocar' de la cola es exactamente ese predicado", async () => {
+  // Matriz de estados de un renglón. Cada uno es su propio producto libre; la cola
+  // debe contar exactamente los que `esMovibleAParte2` llama movibles.
+  const casos = [
+    { cantidad_despachador: null, motivo: null, agotado: false },
+    { cantidad_despachador: 0, motivo: null, agotado: false },
+    { cantidad_despachador: 0, motivo: "sin_stock", agotado: false },
+    { cantidad_despachador: 0, motivo: null, agotado: true },
+    { cantidad_despachador: 3, motivo: null, agotado: false },
+    { cantidad_despachador: null, motivo: "inventario_inflado", agotado: false },
+    { cantidad_despachador: null, motivo: null, agotado: true },
+    { cantidad_despachador: "0", motivo: null, agotado: false },
+    { cantidad_despachador: 0.5, motivo: null, agotado: false },
+  ];
+  casos.forEach((c, i) => items().push(fila(P1, `M${i}`, c)));
+  const esperado = casos.filter((c) => DespachoModel.esMovibleAParte2(c)).length;
+  const v = await GruposService.obtenerGrupo(GRUPO, { usuario: "nadie@x.com" });
+  assert.equal(v.cola.restantes, esperado);
+  assert.ok(esperado > 0 && esperado < casos.length);
+});
+
+test("vista: bandera apagada sigue dando 404 (el grupo no se expone)", async () => {
+  configPriorizacion = { ...configPriorizacion, activa: false };
+  await rechaza(GruposService.obtenerGrupo(GRUPO, { usuario: "ana" }), 404);
+});
+
+/* ── exigeAsignacion: cuándo rige el candado por asignación ──────────────── */
+
+test("exigeAsignacion: solo con capacidad 047 + bandera + Llano + parte agrupada (grupo_id viene del despacho)", async () => {
+  const previo = DespachoModel.capacidades.asignacion;
+  try {
+    const agrupada = { id: P1, destino: LLANO, grupo_id: GRUPO };
+    const sinGrupo = { id: P1, destino: LLANO, grupo_id: null };
+
+    DespachoModel.capacidades.asignacion = true;
+    assert.equal(await Priorizacion.exigeAsignacion(agrupada), true);
+    assert.equal(await Priorizacion.exigeAsignacion(sinGrupo), false, "no agrupada: legado");
+    assert.equal(await Priorizacion.exigeAsignacion({ ...agrupada, destino: MACHADO }), false, "Machado");
+
+    configPriorizacion = { ...configPriorizacion, activa: false };
+    assert.equal(await Priorizacion.exigeAsignacion(agrupada), false, "bandera apagada");
+
+    configPriorizacion = { ...configPriorizacion, activa: true };
+    DespachoModel.capacidades.asignacion = false;
+    assert.equal(await Priorizacion.exigeAsignacion(agrupada), false, "047 sin aplicar");
+  } finally {
+    DespachoModel.capacidades.asignacion = previo;
+  }
+});
+
+test("exigeAsignacion: sin consultas extra — Machado y despacho suelto no leen nada (ni config)", async () => {
+  configFalla = true; // si leyera la config, fallaría
+  bd.log.length = 0;
+  assert.equal(await Priorizacion.exigeAsignacion({ id: P1, destino: MACHADO, grupo_id: GRUPO }), false);
+  assert.equal(await Priorizacion.exigeAsignacion({ id: P1, destino: LLANO, grupo_id: null }), false);
+  assert.equal(bd.log.length, 0);
+});
+
+test("exigeAsignacion FAIL-CLOSED: parte agrupada + error leyendo la config -> 503 CONFIG_NO_DISPONIBLE (nunca false)", async () => {
+  configFalla = true;
+  await rechaza(
+    Priorizacion.exigeAsignacion({ id: P1, destino: LLANO, grupo_id: GRUPO }),
+    503,
+    "CONFIG_NO_DISPONIBLE",
+  );
+});
+
+test("endpoints de la cola: error de config -> 503 CONFIG_NO_DISPONIBLE (no 409 de bandera apagada)", async () => {
+  configFalla = true;
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana" }), 503, "CONFIG_NO_DISPONIBLE");
+  await rechaza(Priorizacion.terminarLista(GRUPO, { usuario: "ana" }), 503, "CONFIG_NO_DISPONIBLE");
+  await rechaza(Priorizacion.liberarSesion(GRUPO, { usuario: "ana" }), 503, "CONFIG_NO_DISPONIBLE");
+  await rechaza(
+    Priorizacion.forzarCierreSesion(GRUPO, { usuario: "ana", admin: "adm" }),
+    503,
+    "CONFIG_NO_DISPONIBLE",
+  );
+  assert.equal(bd.log.filter((l) => l.rpc).length, 0);
+});
+
+test("publicar sigue FAIL-SAFE: contextoPriorizacion (no estricto) trata el error de config como bandera apagada", async () => {
+  configFalla = true;
+  assert.equal(await Priorizacion.contextoPriorizacion(LLANO), null);
+});
+
+/* ── Fix round: parte atascada en Creado ─────────────────────────────────── */
+
+test("solicitar cura una parte atascada: si el inicio falló, el siguiente solicitar (0 nuevos) la inicia", async () => {
+  items().push(fila(P2, "A3", { asignado_a: "Ana@x.com" }));
+  despacho(P2).inactivo = true; // el primer inicio falla
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar({ partes_tocadas: [P2] }), error: null });
+  const r1 = await Priorizacion.solicitarCola(GRUPO, { usuario: "Ana@x.com" });
+  assert.deepEqual(r1.partes_sin_iniciar, [P2]);
+  assert.equal(despacho(P2).estado, "Creado");
+
+  despacho(P2).inactivo = false;
+  bd.rpcs.traslados_reclamar = async () => ({
+    data: respuestaReclamar({ nuevas_unidades: 0, nuevos_renglones: 0, partes_tocadas: [], cola_restante: 0 }),
+    error: null,
+  });
+  const r2 = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@X.com" });
+  assert.deepEqual(r2.partes_sin_iniciar, []);
+  assert.equal(despacho(P2).estado, "En_recoleccion");
+});
+
+test("solicitar NO inicia una parte Creado donde el usuario no tiene renglones", async () => {
+  items().push(fila(P2, "A3", { asignado_a: "beto@x.com" }));
+  bd.rpcs.traslados_reclamar = async () => ({
+    data: respuestaReclamar({ partes_tocadas: [], nuevas_unidades: 0, nuevos_renglones: 0 }),
+    error: null,
+  });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(despacho(P2).estado, "Creado");
+});
+
+/* ── Fix round: +40 acotado ──────────────────────────────────────────────── */
+
+test("+40 con unidades pendientes -> 409 CUPO_DISPONIBLE y NO se llama a la función (doble toque seguro)", async () => {
+  sembrarVista(); // Ana tiene 3 unidades, las 3 con algo sin tocar
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  await rechaza(
+    Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }),
+    409,
+    "CUPO_DISPONIBLE",
+  );
+  assert.equal(rpcs("traslados_reclamar").length, 0);
+  // Sin extra (pedir lo que le falta del cupo inicial) sigue permitido.
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(rpcs("traslados_reclamar").length, 1);
+});
+
+test("+40 con todo contado (0 pendientes) pasa extra a la función", async () => {
+  sembrarVista();
+  for (const it of items()) if (String(it.asignado_a).toLowerCase() === "ana@x.com") it.cantidad_despachador = 3;
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true });
+  assert.equal(rpcs("traslados_reclamar")[0].args.p_extra, true);
+});
+
+/* ── Ultima ronda (re-revision de S4b-1) ─────────────────────────────────── */
+
+test("S1: +40 con la cola vacia -> 409 COLA_VACIA y sin llamar a la funcion", async () => {
+  // Ana lo tiene todo contado y no queda nada libre.
+  items().push(fila(P1, "A1", { asignado_a: "ana@x.com", cantidad_despachador: 2 }));
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }), 409, "COLA_VACIA");
+  assert.equal(rpcs("traslados_reclamar").length, 0);
+});
+
+test("S3: si la lectura de curacion falla DESPUES del RPC, no es 500: 200 y se intenta iniciar las tocadas", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar({ partes_tocadas: [P2] }), error: null });
+  let rpcHecho = false;
+  const original = bd.rpcs.traslados_reclamar;
+  bd.rpcs.traslados_reclamar = async (a) => ((rpcHecho = true), original(a));
+  bd.hooks.antesDe = (tabla, op) => {
+    if (rpcHecho && tabla === "traslados_despachos" && op === "select") return { error: { message: "boom" } };
+  };
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(despacho(P2).estado, "En_recoleccion");
+  assert.deepEqual(r.partes_sin_iniciar, []);
+});
+
+test("S3: si ademas el inicio falla, las partes tocadas salen en partes_sin_iniciar (200)", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar({ partes_tocadas: [P2] }), error: null });
+  despacho(P2).inactivo = true;
+  bd.hooks.antesDe = (tabla, op) => {
+    if (tabla === "traslados_despachos" && op === "select") return { error: { message: "boom" } };
+  };
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(r.partes_sin_iniciar, [P2]);
+});
+
+test("S4: GET del grupo con ?usuario= y config ilegible -> 503 CONFIG_NO_DISPONIBLE; sin usuario sigue 404", async () => {
+  configFalla = true;
+  await rechaza(GruposService.obtenerGrupo(GRUPO, { usuario: "ana" }), 503, "CONFIG_NO_DISPONIBLE");
+  await rechaza(GruposService.obtenerGrupo(GRUPO), 404);
+});

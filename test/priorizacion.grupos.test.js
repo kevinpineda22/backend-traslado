@@ -670,11 +670,17 @@ test("dividir legado: bandera OFF + parte agrupada (rollback) copia grupo_id a l
   assert.equal(despachos().find((d) => d.id === r.parte2.id).grupo_id, g.id);
 });
 
-test("dividir legado: asignado_a NO se escribe mientras la columna no exista (047, S4)", async () => {
+test("dividir legado: asignado_a NO se escribe mientras la columna no exista (047 sin aplicar)", async () => {
   configPriorizacion = { ...configPriorizacion, activa: false };
   const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
   parteEnRecoleccion(g.id);
-  await DespachoService.dividirEnPartes("dv");
+  const previo = DespachoModel.capacidades.asignacion;
+  DespachoModel.capacidades.asignacion = false;
+  try {
+    await DespachoService.dividirEnPartes("dv");
+  } finally {
+    DespachoModel.capacidades.asignacion = previo;
+  }
   const toques = bd.log.filter((l) => l.tabla === "traslados_items" && l.op !== "select" && l.patch);
   assert.ok(toques.length > 0);
   assert.equal(
@@ -688,22 +694,46 @@ test("dividir legado: con la columna disponible (S4) limpia asignado_a de lo que
   const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
   parteEnRecoleccion(g.id);
   items().find((i) => i.id === "dv-2").asignado_a = "ana@x.com";
+  const previo = DespachoModel.capacidades.asignacion;
   DespachoModel.capacidades.asignacion = true;
   try {
     await DespachoService.dividirEnPartes("dv");
   } finally {
-    DespachoModel.capacidades.asignacion = false;
+    DespachoModel.capacidades.asignacion = previo;
   }
   assert.equal(items().find((i) => i.id === "dv-2").asignado_a, null);
 });
 
+test("dividir legado (047 aplicada, S4b): lo que se muda pierde asignado_a/asignado_at; lo contado se queda con su dueño", async () => {
+  configPriorizacion = { ...configPriorizacion, activa: false };
+  const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
+  parteEnRecoleccion(g.id);
+  assert.equal(DespachoModel.capacidades.asignacion, true, "S4b enciende la capacidad");
+  const asignar = (id) =>
+    Object.assign(items().find((i) => i.id === id), {
+      asignado_a: "ana@x.com",
+      asignado_at: "2026-11-30T09:00:00.000Z",
+    });
+  asignar("dv-1"); // contado: no se muda
+  asignar("dv-2"); // sin tocar: se muda a la parte 2
+  const r = await DespachoService.dividirEnPartes("dv");
+  const contado = items().find((i) => i.id === "dv-1");
+  const mudado = items().find((i) => i.id === "dv-2");
+  assert.equal(mudado.despacho_id, r.parte2.id);
+  assert.equal(mudado.asignado_a, null);
+  assert.equal(mudado.asignado_at, null);
+  assert.equal(contado.despacho_id, "dv");
+  assert.equal(contado.asignado_a, "ana@x.com", "lo contado conserva su dueño");
+});
+
 test("dividir legado: despacho sin grupo con la columna disponible no escribe asignado_a (byte-identical)", async () => {
   parteEnRecoleccion(null);
+  const previo = DespachoModel.capacidades.asignacion;
   DespachoModel.capacidades.asignacion = true;
   try {
     await DespachoService.dividirEnPartes("dv");
   } finally {
-    DespachoModel.capacidades.asignacion = false;
+    DespachoModel.capacidades.asignacion = previo;
   }
   const toques = bd.log.filter((l) => l.tabla === "traslados_items" && l.patch);
   assert.equal(

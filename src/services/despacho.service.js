@@ -524,7 +524,33 @@ async function marcarRequisicionPendiente(id) {
  * Si el despacho se creó sin despachador asignado, se asigna en este paso.
  */
 export async function iniciarRecoleccion(id, despachadorId) {
-  return DespachoModel.iniciarRecoleccion(id, despachadorId);
+  return conGuardiaDeCola((opts) => DespachoModel.iniciarRecoleccion(id, despachadorId, opts));
+}
+
+/**
+ * Una parte AGRUPADA con la cola activa se arranca y se suelta por la cola (solicitar / liberar
+ * / terminar), no con el iniciar/abandonar legado: abandonar resetearía conteos de otros y
+ * iniciar le pondría un dueño único a un despacho compartido. 409 USAR_COLA.
+ *
+ * CERO consultas extra para lo de siempre: la operación legada se intenta con `sinGrupo` (una
+ * condición más en su mismo UPDATE). Solo si cae sobre una parte agrupada el modelo avisa
+ * (PARTE_AGRUPADA) y recién ahí se mira la bandera (estricto: un error de config no abre el
+ * candado). Bandera apagada: se repite la operación sin la condición, como antes de la cola.
+ */
+async function conGuardiaDeCola(operacion) {
+  try {
+    return await operacion({ sinGrupo: true });
+  } catch (err) {
+    if (err?.codigo !== "PARTE_AGRUPADA") throw err;
+    const ctx = await Priorizacion.contextoPriorizacion(err.destino, { estricto: true });
+    if (!ctx) return operacion({ sinGrupo: false });
+    const e = createError(
+      409,
+      "Esta parte pertenece a un grupo con cola por usuario: pedí tus productos desde la lista del grupo.",
+    );
+    e.codigo = "USAR_COLA";
+    throw e;
+  }
 }
 
 /**
@@ -541,7 +567,9 @@ export async function abandonarRecoleccion(id, despachadorId) {
     e.expose = true;
     throw e;
   }
-  const despacho = await DespachoModel.abandonarRecoleccion(id, despachadorId);
+  const despacho = await conGuardiaDeCola((opts) =>
+    DespachoModel.abandonarRecoleccion(id, despachadorId, opts),
+  );
   await ItemModel.resetRecoleccionByDespacho(id);
   // Los contenedores son parte del conteo: si quedaran, el próximo encontraría
   // canastillas "llenas" con productos que el reset acaba de poner sin contar.
@@ -606,7 +634,7 @@ export async function dividirEnPartes(id) {
   // Sin grupo no se consulta nada extra: el camino de siempre es idéntico.
   const grupoId = despacho.grupo_id ?? null;
   if (grupoId) {
-    const ctx = await Priorizacion.contextoPriorizacion(despacho.destino);
+    const ctx = await Priorizacion.contextoPriorizacion(despacho.destino, { estricto: true });
     if (ctx) {
       const e = createError(
         409,
@@ -766,9 +794,10 @@ export async function obtenerManifiesto(despachoId) {
  * Registrar cantidad recolectada por el despachador para un item.
  * `motivo` (opcional): motivo del faltante — ver ItemModel.MOTIVOS_FALTANTE.
  * `despachoId`: el renglón TIENE que ser de ese despacho (ver el modelo).
+ * `opts.exigirAsignacion`: cola por usuario (047), ver `ItemModel.updateCantidadDespachador`.
  */
-export async function registrarRecoleccion(itemId, cantidad, agotado, motivo = null, nueva_um = null, nueva_cant_admin = null, nuevo_factor = null, recolectadoPor = null, despachoId = null, cantidadSuelta = null, motivoNota = null) {
-  return ItemModel.updateCantidadDespachador(itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota);
+export async function registrarRecoleccion(itemId, cantidad, agotado, motivo = null, nueva_um = null, nueva_cant_admin = null, nuevo_factor = null, recolectadoPor = null, despachoId = null, cantidadSuelta = null, motivoNota = null, opts = {}) {
+  return ItemModel.updateCantidadDespachador(itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota, opts);
 }
 
 /** Renglones por tanda en `registrarLoteRecoleccion`. */
@@ -781,6 +810,10 @@ export const TANDA_RECOLECCION = 8;
  *   · escrito                     → va en `resultados`.
  *   · RENGLON_TOMADO              → lo cuenta otra persona: va en `conflictos`
  *                                   para que el front lo marque como ajeno.
+ *   · ASIGNADO_A_OTRO             → (cola por usuario, 047) el renglón está asignado a otra
+ *                                   persona o sigue en la cola: también va en `conflictos`
+ *                                   y el resto del lote se procesa. Cada conflicto trae su
+ *                                   `codigo` (RENGLON_TOMADO | ASIGNADO_A_OTRO).
  *   · RENGLON_FUERA_DEL_DESPACHO  → ya no es de este traslado (se mudó a la parte
  *                                   2 o se quitó): va en `fuera_de_despacho`. No
  *                                   se escribe en ningún lado, y el front deja de
@@ -808,6 +841,15 @@ export const TANDA_RECOLECCION = 8;
  */
 export async function registrarLoteRecoleccion(despachoId, items, despachadorId = null) {
   const despacho = await DespachoModel.assertPuedeRecolectar(despachoId, despachadorId);
+
+  // Cola por usuario: con la bandera encendida y una parte agrupada de Llano, cada renglón
+  // tiene que estar asignado a quien escribe. Se decide UNA vez por lote; en cualquier otro
+  // caso (bandera apagada, Machado, despacho suelto) no hay ninguna consulta extra.
+  const exigirAsignacion = await Priorizacion.exigeAsignacion({
+    id: despachoId,
+    destino: despacho?.destino,
+    grupo_id: despacho?.grupo_id ?? null,
+  });
 
   const unicos = [...new Map((items || []).map((it) => [it.id, it])).values()];
 
@@ -848,6 +890,7 @@ export async function registrarLoteRecoleccion(despachoId, items, despachadorId 
           despachoId,
           item.cantidad_suelta ?? null,
           item.motivo_nota ?? null,
+          { exigirAsignacion },
         ),
       ),
     );
@@ -859,8 +902,13 @@ export async function registrarLoteRecoleccion(despachoId, items, despachadorId 
         return;
       }
       const err = s.reason;
-      if (err?.codigo === "RENGLON_TOMADO") {
-        conflictos.push({ item_id: tanda[i].id, dueno: err.dueno, error: err.message });
+      if (err?.codigo === "RENGLON_TOMADO" || err?.codigo === "ASIGNADO_A_OTRO") {
+        conflictos.push({
+          item_id: tanda[i].id,
+          dueno: err.dueno,
+          error: err.message,
+          codigo: err.codigo,
+        });
       } else if (err?.codigo === "RENGLON_FUERA_DEL_DESPACHO") {
         fuera.push({ item_id: tanda[i].id, error: err.message });
         console.warn(

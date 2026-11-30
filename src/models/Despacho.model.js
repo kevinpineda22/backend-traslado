@@ -6,11 +6,12 @@ const TABLE = "traslados_despachos";
 /**
  * Qué columnas opcionales de las migraciones de priorización ya existen en la base.
  * `asignacion` = `traslados_items.asignado_a` / `asignado_at` (migración 047, etapa S4).
- * Hasta que la 047 esté aplicada y el código de la cola la use, ninguna escritura puede
- * mencionarlas: PostgREST rechaza una columna inexistente. S4 lo pone en true.
- * Es un objeto (y no una constante) para que los tests puedan simular la etapa S4.
+ * Está en true desde S4b: la 047 ya se aplicó en Supabase. Mientras fue false, ninguna
+ * escritura podía mencionarlas (PostgREST rechaza una columna inexistente); ponerlo en false
+ * apaga toda escritura/lectura de esas columnas en un ambiente sin la 047. Es un objeto (y
+ * no una constante) para que los tests puedan simular los dos estados.
  */
-export const capacidades = { asignacion: false };
+export const capacidades = { asignacion: true };
 
 // Estados finales: el traslado ya se cerró (el stock se movió / no aplica).
 const ESTADOS_FINALES = ["Auditado", "Rechazado", "Recibido_con_inconsistencia"];
@@ -387,7 +388,9 @@ export async function updateStatus(id, nuevoEstado, { despachadorId } = {}) {
     .update(patch)
     .eq("id", id)
     .eq("estado", actual.estado);
-  if (despachadorId) q = q.eq("despachador_id", despachadorId);
+  // El candado de dueño solo aplica si el despacho TIENE dueño: una parte agrupada que arrancó
+  // la cola (S4b) no tiene `despachador_id`, y exigir uno aquí la dejaría sin poder cerrarse.
+  if (despachadorId && actual.despachador_id) q = q.eq("despachador_id", despachadorId);
 
   const { data, error } = await q.select().single();
 
@@ -450,11 +453,14 @@ export async function assertPuedeRecolectar(id, despachadorId) {
     .from(TABLE)
     // `origen` lo usa el lote de recolección: hay motivos que solo valen para
     // ciertas bodegas (ItemModel.MOTIVOS_SOLO_ORIGEN).
-    .select("estado, despachador_id, inactivo, origen")
+    .select("estado, despachador_id, inactivo, origen, destino, grupo_id")
     .eq("id", id)
-    .single();
+    .maybeSingle();
 
-  if (error || !d) {
+  // Un error de lectura NO es "no existe": disfrazarlo de 404 hacía que un corte de red se
+  // leyera como un traslado borrado (y, con la cola, dejaría al cliente descartando su trabajo).
+  if (error) throw new Error(`Error al leer el despacho: ${error.message}`);
+  if (!d) {
     const e = new Error("Despacho no encontrado");
     e.statusCode = 404;
     e.expose = true;
@@ -553,7 +559,7 @@ export async function assertPuedeCargar(id, despachadorId) {
  * Solo lanza cuando entrar NO tiene sentido: el despacho se inactivó o ya avanzó
  * más allá de la recolección.
  */
-export async function iniciarRecoleccion(id, despachadorId) {
+export async function iniciarRecoleccion(id, despachadorId, { sinGrupo = false } = {}) {
   const patch = {
     estado: "En_recoleccion",
     updated_at: new Date().toISOString(),
@@ -561,16 +567,19 @@ export async function iniciarRecoleccion(id, despachadorId) {
   };
   if (despachadorId) patch.despachador_id = despachadorId;
 
-  const { data, error } = await supabase
+  let q = supabase
     .from(TABLE)
     .update(patch)
     .eq("id", id)
     .eq("estado", "Creado")
     // Un inactivo no se puede reclamar. Va atado al mismo UPDATE atómico y no en
     // un chequeo previo: entre leer y escribir, el barrido pudo inactivarlo.
-    .eq("inactivo", false)
-    .select()
-    .single();
+    .eq("inactivo", false);
+  // `sinGrupo` (cola por usuario): una parte AGRUPADA no se reclama por este camino cuando la
+  // cola está activa. La condición viaja en el mismo UPDATE (cero consultas extra para un
+  // despacho suelto, que es el caso de siempre); si no matchea por eso, abajo se avisa.
+  if (sinGrupo) q = q.is("grupo_id", null);
+  const { data, error } = await q.select().single();
 
   if (data) return data;
 
@@ -595,6 +604,9 @@ export async function iniciarRecoleccion(id, despachadorId) {
   if (actual && actual.estado === "En_recoleccion" && !actual.inactivo) {
     return actual;
   }
+  if (sinGrupo && actual?.grupo_id && actual.estado === "Creado" && !actual.inactivo) {
+    throw parteAgrupada(actual.destino);
+  }
 
   const err = new Error(
     actual?.inactivo
@@ -606,6 +618,14 @@ export async function iniciarRecoleccion(id, despachadorId) {
   return Promise.reject(err);
 }
 
+/** Señal interna: la operación legada cayó sobre una parte agrupada (el servicio decide si la cola manda). */
+function parteAgrupada(destino) {
+  const e = new Error("parte agrupada");
+  e.codigo = "PARTE_AGRUPADA";
+  e.destino = destino;
+  return e;
+}
+
 /**
  * Abandonar la recolección: devuelve el despacho al POOL (estado Creado, sin
  * despachador) para que otra persona lo tome. Atómico y con candado de propiedad:
@@ -613,9 +633,9 @@ export async function iniciarRecoleccion(id, despachadorId) {
  * suelta un despacho ajeno ni pisa un cambio de estado concurrente.
  * El reset de las cantidades de los ítems lo hace el service, tras este flip.
  */
-export async function abandonarRecoleccion(id, despachadorId) {
+export async function abandonarRecoleccion(id, despachadorId, { sinGrupo = false } = {}) {
   const ahora = new Date().toISOString();
-  const { data, error } = await supabase
+  let q = supabase
     .from(TABLE)
     .update({
       estado: "Creado",
@@ -630,15 +650,15 @@ export async function abandonarRecoleccion(id, despachadorId) {
     })
     .eq("id", id)
     .eq("estado", "En_recoleccion")
-    .eq("despachador_id", despachadorId)
-    .select()
-    .single();
+    .eq("despachador_id", despachadorId);
+  if (sinGrupo) q = q.is("grupo_id", null); // ver iniciarRecoleccion
+  const { data, error } = await q.select().single();
 
   if (error || !data) {
     // Leer el estado real para devolver el código correcto (403 vs 409 vs 404).
     const { data: actual } = await supabase
       .from(TABLE)
-      .select("estado, despachador_id")
+      .select("estado, despachador_id, grupo_id, destino")
       .eq("id", id)
       .single();
     if (!actual) {
@@ -646,6 +666,9 @@ export async function abandonarRecoleccion(id, despachadorId) {
       e.statusCode = 404;
       e.expose = true;
       throw e;
+    }
+    if (sinGrupo && actual.grupo_id && actual.estado === "En_recoleccion") {
+      throw parteAgrupada(actual.destino);
     }
     if (actual.estado !== "En_recoleccion") {
       const e = new Error(`No se puede abandonar: el despacho está en estado ${actual.estado}`);

@@ -105,7 +105,7 @@ export async function partesDe(grupoIds) {
   const { data, error } = await supabase
     .from("traslados_despachos")
     .select(
-      "id, grupo_id, estado, siesa_estado, siesa_error, siesa_docto, publicado_at, created_at, " +
+      "id, grupo_id, estado, inactivo, siesa_estado, siesa_error, siesa_docto, publicado_at, created_at, " +
         "traslados_items(id, cantidad_despachador, motivo, agotado)",
     )
     .in("grupo_id", grupoIds);

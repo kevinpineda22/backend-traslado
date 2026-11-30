@@ -1,6 +1,7 @@
 import { supabase } from "../config/supabase.js";
 import { createError } from "../middleware/errorHandler.js";
 import * as ContenedorModel from "./Contenedor.model.js";
+import { esMovibleAParte2 } from "./Despacho.model.js";
 
 const TABLE = "traslados_items";
 
@@ -179,11 +180,17 @@ export async function estadisticasMotivos() {
  * @param {string|null} [despachoId] - despacho al que TIENE que pertenecer el renglón
  * @param {number|null} [cantidadSuelta] - parte sin contenedor (UM del renglón)
  * @param {string|null} [motivoNota] - nota del motivo; solo se guarda para MOTIVOS_CON_NOTA
+ * @param {object} [opts]
+ * @param {boolean} [opts.exigirAsignacion] - cola por usuario (047): el renglón tiene que estar
+ *   ASIGNADO a `recolectadoPor` (sin distinguir mayúsculas). Un renglón sin asignar (NULL) o
+ *   asignado a otro se rechaza con 409 ASIGNADO_A_OTRO. Lo pide el servicio solo con la bandera
+ *   encendida y una parte agrupada de Llano; sin esto la escritura es la de siempre.
  * @throws 409 RENGLON_TOMADO si el renglón ya lo está contando otra persona
+ * @throws 409 ASIGNADO_A_OTRO (con `exigirAsignacion`) si el renglón no es de quien escribe
  * @throws 409 RENGLON_FUERA_DEL_DESPACHO si el renglón no es (o dejó de ser) del despacho
  */
-export async function updateCantidadDespachador(itemId, cantidad, agotado = false, motivo = null, nueva_um = null, nueva_cant_admin = null, nuevo_factor = null, recolectadoPor = null, despachoId = null, cantidadSuelta = null, motivoNota = null) {
-  const pedidoEscritura = { itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota };
+export async function updateCantidadDespachador(itemId, cantidad, agotado = false, motivo = null, nueva_um = null, nueva_cant_admin = null, nuevo_factor = null, recolectadoPor = null, despachoId = null, cantidadSuelta = null, motivoNota = null, { exigirAsignacion = false } = {}) {
+  const pedidoEscritura = { itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota, exigirAsignacion };
 
   // Dos vueltas alcanzan: la segunda relee el renglón y, si lo que cambió fue el
   // dueño o el despacho, lanza el error que corresponde. Si vuelve a perder la
@@ -202,6 +209,30 @@ export async function updateCantidadDespachador(itemId, cantidad, agotado = fals
   throw e;
 }
 
+/** Dos usuarios son el mismo sin distinguir mayúsculas ni espacios en los bordes. */
+const mismoUsuario = (a, b) =>
+  String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+
+/**
+ * COLA POR USUARIO (047): ¿puede `escritor` escribir este renglón? Es UNA sola regla para todas
+ * las puertas de escritura (recolectar, canastillas):
+ *   · asignado a él (sin distinguir mayúsculas), o
+ *   · corrección legada: sin asignar (NULL), ya contado (no `esMovibleAParte2`) y con
+ *     `recolectado_por` = él (filas contadas antes de que existiera la cola).
+ * Una fila sin tocar y sin asignar, o asignada a otro, no la escribe nadie más.
+ *
+ * @param {{asignado_a?: string|null, recolectado_por?: string|null, cantidad_despachador?: any, motivo?: any, agotado?: any}} renglon
+ */
+export function escritorPuedeEscribir(renglon, escritor) {
+  if (!escritor) return false;
+  if (renglon.asignado_a) return mismoUsuario(renglon.asignado_a, escritor);
+  return (
+    !esMovibleAParte2(renglon) &&
+    Boolean(renglon.recolectado_por) &&
+    mismoUsuario(renglon.recolectado_por, escritor)
+  );
+}
+
 /** Error de un renglón que no pertenece (o ya no) al despacho de la escritura. */
 function renglonFueraDelDespacho(itemId, despachoId) {
   const e = createError(
@@ -218,11 +249,17 @@ function renglonFueraDelDespacho(itemId, despachoId) {
  * Un intento de escritura. Devuelve la fila escrita, o `null` si el renglón cambió
  * entre la lectura y la escritura (el llamador reintenta y la relectura decide).
  */
-async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota }) {
+async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota, exigirAsignacion }) {
   // Traer cantidad_admin para validar el tope superior contra el valor real en BD.
+  // `asignado_a` (047) solo se pide cuando el servicio exige la asignación: sin eso la
+  // consulta es la de siempre y no depende de que la columna exista.
   let lectura = supabase
     .from(TABLE)
-    .select("cantidad_admin, unidad_medida, recolectado_por, despacho_id, cantidad_despachador")
+    .select(
+      exigirAsignacion
+        ? "cantidad_admin, unidad_medida, recolectado_por, despacho_id, cantidad_despachador, motivo, agotado, asignado_a"
+        : "cantidad_admin, unidad_medida, recolectado_por, despacho_id, cantidad_despachador",
+    )
     .eq("id", itemId);
   if (despachoId) lectura = lectura.eq("despacho_id", despachoId);
   const { data: item, error: errGet } = await lectura.maybeSingle();
@@ -241,7 +278,16 @@ async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo,
   const mismoDueno = (a, b) =>
     String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
 
-  if (recolectadoPor && item.recolectado_por && !mismoDueno(item.recolectado_por, recolectadoPor)) {
+  // Con la cola activa, `recolectado_por` de una fila SIN TOCAR es un sello viejo (un 0-fill, o
+  // el dueño anterior antes de un swap): quien manda es `asignado_a`. Una fila contada de
+  // verdad por otro sigue siendo RENGLON_TOMADO.
+  const selloViejo = exigirAsignacion && esMovibleAParte2(item);
+  if (
+    recolectadoPor &&
+    item.recolectado_por &&
+    !selloViejo &&
+    !mismoDueno(item.recolectado_por, recolectadoPor)
+  ) {
     const e = createError(
       409,
       `Este producto lo está contando ${item.recolectado_por}. Elegí otro para no pisar su conteo.`,
@@ -251,6 +297,23 @@ async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo,
     e.codigo = "RENGLON_TOMADO";
     e.item_id = itemId;
     e.dueno = item.recolectado_por;
+    throw e;
+  }
+
+  // COLA POR USUARIO (047): el renglón tiene que ser de quien escribe. Va DESPUÉS del chequeo
+  // de arriba para que un renglón ya contado por otro siga siendo RENGLON_TOMADO. Un renglón
+  // sin asignar (en la cola) tampoco lo escribe nadie: se reclama primero. Sin escritor
+  // identificado no hay forma de probar la propiedad, así que también se rechaza.
+  if (exigirAsignacion && !escritorPuedeEscribir(item, recolectadoPor)) {
+    const e = createError(
+      409,
+      item.asignado_a
+        ? `Este producto está asignado a ${item.asignado_a}. Elegí otro de tu lista.`
+        : "Este producto no está asignado a vos: pedilo desde tu lista antes de registrarlo.",
+    );
+    e.codigo = "ASIGNADO_A_OTRO";
+    e.item_id = itemId;
+    e.dueno = item.asignado_a ?? null;
     throw e;
   }
 
@@ -337,6 +400,14 @@ async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo,
       item.recolectado_por == null
         ? escritura.is("recolectado_por", null)
         : escritura.eq("recolectado_por", item.recolectado_por);
+  }
+  // Atada también a la asignación leída: si un swap (traslados_liberar) reasigna el renglón
+  // entre la lectura y esta escritura, no matchea, se relee y se rechaza con ASIGNADO_A_OTRO.
+  if (exigirAsignacion) {
+    escritura =
+      item.asignado_a == null
+        ? escritura.is("asignado_a", null)
+        : escritura.eq("asignado_a", item.asignado_a);
   }
   const { data, error } = await escritura.select().maybeSingle();
 

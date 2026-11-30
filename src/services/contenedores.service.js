@@ -2,6 +2,8 @@ import { supabase } from "../config/supabase.js";
 import * as DespachoModel from "../models/Despacho.model.js";
 import * as ContenedorModel from "../models/Contenedor.model.js";
 import { createError } from "../middleware/errorHandler.js";
+import * as Priorizacion from "./priorizacion.service.js";
+import { escritorPuedeEscribir } from "../models/Item.model.js";
 
 /* =============================================
    CONTENEDORES — el despachador agrupa lo que despacha (migración 037)
@@ -91,7 +93,16 @@ export async function crear(despachoId, numero, despachadorId) {
  * @returns {Promise<{resultados:object[], rechazados:object[]}>}
  */
 export async function asignar(despachoId, despachadorId, asignaciones = []) {
-  await DespachoModel.assertPuedeRecolectar(despachoId, despachadorId);
+  const despacho = await DespachoModel.assertPuedeRecolectar(despachoId, despachadorId);
+
+  // Cola por usuario (047): meter un producto en una canastilla reescribe su total y puede
+  // limpiar su "agotado"/motivo, así que es OTRA puerta de escritura del renglón y exige la
+  // misma propiedad que `/recolectar`. Sin bandera / Machado / despacho suelto: como siempre.
+  const exigirAsignacion = await Priorizacion.exigeAsignacion({
+    id: despachoId,
+    destino: despacho?.destino,
+    grupo_id: despacho?.grupo_id ?? null,
+  });
 
   const contenedores = new Map(
     (await ContenedorModel.listarPorDespacho(despachoId)).map((c) => [c.id, c]),
@@ -105,7 +116,11 @@ export async function asignar(despachoId, despachadorId, asignaciones = []) {
   const itemIds = [...new Set(unicas.map((a) => a.item_id))];
   const { data: renglones, error: errItems } = await supabase
     .from("traslados_items")
-    .select("id, despacho_id, cantidad_admin, cantidad_suelta, cantidad_despachador, descripcion, motivo")
+    .select(
+      exigirAsignacion
+        ? "id, despacho_id, cantidad_admin, cantidad_suelta, cantidad_despachador, descripcion, motivo, agotado, recolectado_por, asignado_a"
+        : "id, despacho_id, cantidad_admin, cantidad_suelta, cantidad_despachador, descripcion, motivo",
+    )
     .in("id", itemIds.length ? itemIds : ["00000000-0000-0000-0000-000000000000"])
     .eq("despacho_id", despachoId);
   if (errItems) throw new Error(`Error al leer los productos: ${errItems.message}`);
@@ -136,6 +151,17 @@ export async function asignar(despachoId, despachadorId, asignaciones = []) {
         a,
         "RENGLON_FUERA_DEL_DESPACHO",
         "Este producto ya no es parte de este traslado (se movió a otra parte o se quitó).",
+      );
+      continue;
+    }
+
+    if (exigirAsignacion && !escritorPuedeEscribir(r, despachadorId)) {
+      rechazar(
+        a,
+        "ASIGNADO_A_OTRO",
+        r.asignado_a
+          ? `"${r.descripcion || "Este producto"}" está asignado a ${r.asignado_a}.`
+          : `"${r.descripcion || "Este producto"}" no está asignado a vos: pedilo desde tu lista.`,
       );
       continue;
     }
@@ -177,13 +203,26 @@ export async function asignar(despachoId, despachadorId, asignaciones = []) {
       patch.agotado = false;
       if (MOTIVOS_DE_CERO.includes(r.motivo)) patch.motivo = null;
     }
+    // Con la cola activa se escribe SIEMPRE (aunque no haya nada que cambiar): un parche vacío
+    // se convierte en un UPDATE inocuo cuyo único fin es re-verificar la propiedad ya mismo.
+    if (exigirAsignacion && Object.keys(patch).length === 0) patch.despacho_id = despachoId;
     if (Object.keys(patch).length) {
-      const { error: errPatch } = await supabase
+      let upd = supabase
         .from("traslados_items")
         .update(patch)
         .eq("id", r.id)
         .eq("despacho_id", despachoId);
+      // Atado a la asignación leída: un swap entre el chequeo y esta escritura no la deja pasar.
+      // (`recalcularTotal` solo deriva el total del desglose: no necesita este candado.)
+      if (exigirAsignacion) {
+        upd = r.asignado_a == null ? upd.is("asignado_a", null) : upd.eq("asignado_a", r.asignado_a);
+      }
+      const { data: escrito, error: errPatch } = await upd.select("id");
       if (errPatch) throw new Error(`Error al preparar el producto: ${errPatch.message}`);
+      if (exigirAsignacion && !escrito?.length) {
+        rechazar(a, "ASIGNADO_A_OTRO", "Este producto cambió de dueño mientras se guardaba: recargá tu lista.");
+        continue;
+      }
     }
 
     await ContenedorModel.escribirAsignacion(c.id, r.id, cantidad, despachadorId);

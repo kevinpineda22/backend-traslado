@@ -67,6 +67,30 @@ const publicarParcialSchema = z.object({
     .optional(),
 });
 
+// Cola por usuario de Llano (S4b). Zod descarta lo que no declara: el cliente NO puede
+// mandar su propio cupo (los cupos salen de la config `priorizacion`).
+const usuarioColaSchema = z
+  .string({ required_error: "usuario es requerido", invalid_type_error: "usuario debe ser texto" })
+  .trim()
+  .min(1, "usuario es requerido")
+  .max(200, "usuario es demasiado largo");
+
+const colaSolicitarSchema = z.object({
+  usuario: usuarioColaSchema,
+  // true = "+40" (suma el cupo extra de la config). Cualquier otra cosa se rechaza.
+  extra: z.boolean().optional(),
+});
+
+const colaUsuarioSchema = z.object({ usuario: usuarioColaSchema });
+
+const colaForzarCierreSchema = z.object({
+  admin: z
+    .string({ required_error: "admin es requerido", invalid_type_error: "admin debe ser texto" })
+    .trim()
+    .min(1, "admin es requerido")
+    .max(200, "admin es demasiado largo"),
+});
+
 // Esquema para cambio de estado
 const cambiarEstadoSchema = z.object({
   estado: z.enum([
@@ -514,6 +538,9 @@ export const validators = {
   idParam,
   crearDespacho: validate(crearDespachoSchema),
   publicarParcial: validate(publicarParcialSchema),
+  colaSolicitar: validate(colaSolicitarSchema),
+  colaUsuario: validate(colaUsuarioSchema),
+  colaForzarCierre: validate(colaForzarCierreSchema),
   cargarCamion: validate(cargarCamionSchema),
   vehiculo: validate(vehiculoSchema),
   conductor: validate(conductorSchema),

@@ -122,13 +122,32 @@ class Consulta {
     this.filtros.push((r) => r[c] != null && r[c] >= v);
     return this;
   }
-  order() {
+  /** `like` de PG sin distinguir mayúsculas: % y _ son comodines, la barra invertida escapa. */
+  ilike(c, patron) {
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    let re = "";
+    const p = String(patron);
+    for (let i = 0; i < p.length; i++) {
+      const ch = p[i];
+      if (ch === "\\" && i + 1 < p.length) re += esc(p[++i]);
+      else if (ch === "%") re += ".*";
+      else if (ch === "_") re += ".";
+      else re += esc(ch);
+    }
+    const regex = new RegExp(`^${re}$`, "is");
+    this.filtros.push((r) => r[c] != null && regex.test(String(r[c])));
+    return this;
+  }
+  order(col, opts) {
+    (this.ordenes ||= []).push([col, opts]);
     return this;
   }
   limit() {
     return this;
   }
-  range() {
+  /** Como PostgREST: `range(a, b)` devuelve las filas a..b (inclusive) del resultado. */
+  range(desde, hasta) {
+    this.rango = [desde, hasta];
     return this;
   }
 
@@ -176,13 +195,14 @@ class Consulta {
       const corto = await this.bd.hooks.antesDe(this.tabla, this.op, this);
       if (corto?.error) return { data: null, error: corto.error };
     }
-    this.bd.log.push({ tabla: this.tabla, op: this.op, patch: this.patch });
+    this.bd.log.push({ tabla: this.tabla, op: this.op, patch: this.patch, ...(this.ordenes ? { orden: this.ordenes } : {}) });
 
     const tabla = this.filasDeTabla();
     let salida = [];
 
     if (this.op === "select") {
       salida = tabla.filter((r) => this.coincide(r)).map((r) => this.conEmbebidos(r, this.cols));
+      if (this.rango) salida = salida.slice(this.rango[0], this.rango[1] + 1);
     } else if (this.op === "update") {
       for (const r of tabla) {
         if (this.coincide(r)) {
