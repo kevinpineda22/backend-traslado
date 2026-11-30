@@ -2132,6 +2132,71 @@ export async function contarPresentes(despachoId, itemIds) {
   return presentes;
 }
 
+/** ¿El error de PostgREST/PG dice que la función `nombre` no existe (migración sin correr)? */
+function funcionNoExiste(error, nombre) {
+  if (!error) return false;
+  // PGRST202: PostgREST no la encuentra en su caché de esquema. 42883: PG "undefined_function".
+  // Se exige que el mensaje nombre la función: un 42883 que viene de OTRA función invocada
+  // dentro de la transacción es un bug real y no debe esconderse bajo el camino JS.
+  const codigo = error.code === "PGRST202" || error.code === "42883";
+  return codigo && String(error.message || "").includes(nombre);
+}
+
+/** Errores de negocio que levanta `traslados_publicar_parcial` (RAISE EXCEPTION, 047). */
+const ERRORES_PUBLICAR_RPC = {
+  TRASLADOS_NINGUNO_PRESENTE: [
+    422,
+    "Ninguno de los productos seleccionados está en el listado: ya se publicaron o se quitaron.",
+  ],
+  TRASLADOS_BORRADOR_CAMBIO: [
+    409,
+    "El listado cambió mientras se publicaba (alguien lo finalizó, lo reabrió o lo descartó). No se publicó nada.",
+  ],
+  TRASLADOS_NADA_MOVIDO: [
+    409,
+    "Los productos seleccionados se publicaron en otra parte mientras tanto. No se creó ninguna parte nueva.",
+  ],
+  TRASLADOS_GRUPO_NO_ABIERTO: [
+    409,
+    "El grupo de publicación ya no está abierto. Volvé a intentar la publicación.",
+  ],
+};
+
+/**
+ * Publica vía `traslados_publicar_parcial` (047). Devuelve `null` si la función no existe
+ * todavía (el llamador cae al camino JS); lanza si falló por otra razón.
+ */
+async function publicarParcialRpc(cab, itemIds, grupoId) {
+  const { data, error } = await supabase.rpc("traslados_publicar_parcial", {
+    p_borrador: cab.id,
+    p_item_ids: itemIds,
+    p_grupo: grupoId,
+  });
+  if (error) {
+    if (funcionNoExiste(error, "traslados_publicar_parcial")) {
+      // Visible en el log: con la bandera encendida y la 047 sin aplicar se pierde la
+      // atomicidad contra finalizar/reabrir (queda la ventana de milisegundos de la S3).
+      console.warn(
+        "[grupos] traslados_publicar_parcial no existe (¿falta aplicar sql/047?): se usa el camino JS sin lock por grupo.",
+      );
+      return null;
+    }
+    const conocido = Object.entries(ERRORES_PUBLICAR_RPC).find(([clave]) =>
+      String(error.message || "").includes(clave),
+    );
+    if (conocido) throw errorHttp(conocido[1][0], conocido[1][1]);
+    throw new Error(`Error al publicar la parte: ${error.message}`);
+  }
+  if (!data?.despacho?.id) {
+    throw new Error("Error al publicar la parte: traslados_publicar_parcial respondió sin la parte creada.");
+  }
+  return {
+    despacho: data.despacho,
+    movidos: Array.isArray(data?.movidos) ? data.movidos : [],
+    restantes: Number(data?.restantes) || 0,
+  };
+}
+
 /**
  * PUBLICAR PARCIAL — saca ítems del borrador y los publica como un despacho nuevo.
  *
@@ -2151,9 +2216,9 @@ export async function contarPresentes(despachoId, itemIds) {
  * ATOMICIDAD (límite conocido): PostgREST no permite "mover solo si el borrador sigue en
  * Borrador" en una sola sentencia. Se cerca (UPDATE condicional) y además se RE-VERIFICA el
  * estado del borrador antes de cada tanda, abortando y deshaciendo si cambió. Queda una
- * ventana de milisegundos entre esa lectura y el UPDATE; el cierre completo llega con la
- * función PG con lock por grupo de S4a.2 (`traslados_publicar_parcial`), que reemplaza este
- * camino sin cambiar el contrato.
+ * ventana de milisegundos entre esa lectura y el UPDATE. Ese límite está cerrado en la
+ * función PG con lock por grupo (`traslados_publicar_parcial`, sql/047), que se usa primero
+ * y deja este camino solo como respaldo mientras la 047 no esté aplicada (mismo contrato).
  *
  * ORDEN: primero se verifica que haya algo que mover (no se crea una parte para
  * descubrir después que estaba vacía), luego se cerca el borrador (sigue en Borrador),
@@ -2169,6 +2234,11 @@ export async function contarPresentes(despachoId, itemIds) {
  *   restantes = ítems que quedan en el borrador (0 = se publicó el listado completo)
  */
 export async function publicarParcial(cab, itemIds, grupoId) {
+  // Camino preferido: la función PG (047) hace todo en UNA transacción, bajo el lock del grupo.
+  // Si la migración aún no se corrió, `publicarParcialRpc` devuelve null y sigue el camino JS.
+  const viaRpc = await publicarParcialRpc(cab, itemIds, grupoId);
+  if (viaRpc) return viaRpc;
+
   const lotes = enTandas(itemIds);
 
   // 1. ¿Algo de lo pedido sigue en el borrador?
@@ -2207,7 +2277,8 @@ export async function publicarParcial(cab, itemIds, grupoId) {
       despachador_id: null,
       estado: "Creado",
       disponible_at: ahora,
-      publicado_at: ahora,
+      // El momento de ESTA publicación (no el del borrador): ordena las partes del grupo.
+      publicado_at: new Date().toISOString(),
       grupo_id: grupoId,
     })
     .select()

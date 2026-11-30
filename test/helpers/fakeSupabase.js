@@ -251,6 +251,7 @@ export function crearBD(tablas = {}) {
   const bd = {
     tablas: clonar(tablas),
     hooks: { antesDe: null },
+    rpcs: {},
     log: [],
     defaults: {
       traslados_despachos: { inactivo: false, parte_de: null, parte_num: null },
@@ -265,6 +266,24 @@ export function crearBD(tablas = {}) {
       },
     },
   };
-  bd.supabase = { from: (tabla) => new Consulta(bd, tabla) };
+  bd.supabase = {
+    from: (tabla) => new Consulta(bd, tabla),
+    // `rpc` (funciones PG): sin handler registrado responde como PostgREST cuando la
+    // función no existe (PGRST202), que es lo que pasa antes de correr la migración.
+    rpc: async (nombre, args) => {
+      bd.log.push({ rpc: nombre, args });
+      const h = bd.rpcs[nombre];
+      if (!h) {
+        return {
+          data: null,
+          error: {
+            code: "PGRST202",
+            message: `Could not find the function public.${nombre} in the schema cache`,
+          },
+        };
+      }
+      return h(args);
+    },
+  };
   return bd;
 }

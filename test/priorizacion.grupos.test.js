@@ -30,7 +30,9 @@ function mockModulo(ruta, exportaciones) {
 }
 
 before(async () => {
-  mockModulo("../src/config/supabase.js", { supabase: { from: (t) => bd.supabase.from(t) } });
+  mockModulo("../src/config/supabase.js", {
+    supabase: { from: (t) => bd.supabase.from(t), rpc: (n, a) => bd.supabase.rpc(n, a) },
+  });
   mockModulo("../src/models/Config.model.js", {
     obtener: async () => ({
       llano: { A: 1, B: 3, C: 5 },
