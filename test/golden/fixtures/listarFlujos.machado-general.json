@@ -1,0 +1,50 @@
+[
+  {
+    "id": "general",
+    "nombre": "Traslado General",
+    "logica": "stock_seguridad",
+    "clasifica": false,
+    "origen": {
+      "codigo": "PV001",
+      "nombre": "Principal Copacabana"
+    },
+    "destinos": [
+      {
+        "codigo": "00301",
+        "nombre": "Girardota Parque"
+      },
+      {
+        "codigo": "00201",
+        "nombre": "Villahermosa"
+      },
+      {
+        "codigo": "00701",
+        "nombre": "Barbosa"
+      },
+      {
+        "codigo": "00801",
+        "nombre": "San Juan"
+      },
+      {
+        "codigo": "00601",
+        "nombre": "Vegas"
+      }
+    ]
+  },
+  {
+    "id": "machado",
+    "nombre": "Traslado Machado",
+    "logica": "abc",
+    "clasifica": false,
+    "origen": {
+      "codigo": "PV001",
+      "nombre": "Principal Copacabana"
+    },
+    "destinos": [
+      {
+        "codigo": "01201",
+        "nombre": "Machado"
+      }
+    ]
+  }
+]

@@ -53,6 +53,8 @@ before(async () => {
   });
   mock.module("../src/models/Config.model.js", {
     exports: {
+      // Priorización apagada: estos tests cubren el comportamiento de siempre.
+      obtenerPriorizacion: async () => ({ activa: false }),
       obtener: async () => ({ llano: { A: 1, B: 3, C: 5 }, general: { periodoCubrimiento: null } }),
     },
   });

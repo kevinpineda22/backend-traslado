@@ -180,3 +180,100 @@ export async function guardarAlertas(entrada) {
   if (error) throw new Error(`Error al guardar config de alertas: ${error.message}`);
   return config;
 }
+
+/* =============================================
+   Priorización segmentada (Llano)
+
+   Clave PROPIA `priorizacion`. No se mezcla con `reposicion` a propósito:
+   `guardar()` de reposición reescribe el valor entero de SU clave, y una bandera
+   viviendo ahí se perdería (o se pisaría) con cada guardado de cadencias.
+
+   `activa` es el interruptor de todo el cambio y arranca APAGADO: encenderlo es una
+   decisión del encargado, no un efecto de desplegar código. Apagarlo devuelve Llano
+   a su comportamiento anterior sin deploy.
+   ============================================= */
+
+const CLAVE_PRIORIZACION = "priorizacion";
+
+export const PRIORIZACION_DEFAULT = {
+  activa: false,
+  // Se sella al pasar activa false → true. Es la referencia de rotación de un
+  // bucket que nunca se revisó (ver spec D3).
+  activadaAt: null,
+  diasRotacion: 8,
+  umbralRevision: 0.3,
+  cupoInicial: 120,
+  cupoExtra: 40,
+  riesgo: { veces: 3, ventana: 5 },
+};
+
+/** Entero > 0 (redondeado) o el default. */
+const enteroPos = (v, def) => {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) && n > 0 ? n : def;
+};
+
+/** Fecha ISO válida o null. */
+const fechaIso = (v) => {
+  if (typeof v !== "string") return null;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? null : new Date(t).toISOString();
+};
+
+/** Normaliza una config de priorización cruda (de la BD o del request) al shape canónico. */
+export function sanearPriorizacion(v) {
+  const d = PRIORIZACION_DEFAULT;
+  const umbral = Number(v?.umbralRevision);
+  const ventana = enteroPos(v?.riesgo?.ventana, d.riesgo.ventana);
+  // No puede pedirse más ocurrencias que requisiciones en la ventana.
+  const veces = Math.min(enteroPos(v?.riesgo?.veces, d.riesgo.veces), ventana);
+  return {
+    activa: bool(v?.activa, d.activa),
+    activadaAt: fechaIso(v?.activadaAt),
+    diasRotacion: horas(v?.diasRotacion, d.diasRotacion),
+    umbralRevision: Number.isFinite(umbral) && umbral > 0 && umbral <= 1 ? umbral : d.umbralRevision,
+    cupoInicial: enteroPos(v?.cupoInicial, d.cupoInicial),
+    cupoExtra: enteroPos(v?.cupoExtra, d.cupoExtra),
+    riesgo: { veces, ventana },
+  };
+}
+
+/** Config de priorización vigente, completada con defaults (fila ausente = apagada). */
+export async function obtenerPriorizacion() {
+  const { data, error } = await supabase
+    .from(TABLE)
+    .select("valor")
+    .eq("clave", CLAVE_PRIORIZACION)
+    .maybeSingle();
+  if (error) throw new Error(`Error al leer config de priorización: ${error.message}`);
+  return sanearPriorizacion(data?.valor || {});
+}
+
+/**
+ * Upsert de la config de priorización.
+ *
+ * Una clave ausente en la entrada conserva lo vigente (mismo criterio que
+ * `guardar`: quien guarda puede no conocerla). `activadaAt` NO lo fija el cliente:
+ * se sella acá cuando la bandera pasa de apagada a prendida y, si ya estaba
+ * prendida, se conserva. Apagar la bandera no lo borra.
+ */
+export async function guardarPriorizacion(entrada) {
+  const vigente = await obtenerPriorizacion();
+  const fusion = {
+    ...vigente,
+    ...(entrada || {}),
+    riesgo: { ...vigente.riesgo, ...(entrada?.riesgo || {}) },
+    activadaAt: vigente.activadaAt,
+  };
+  const config = sanearPriorizacion(fusion);
+  if (config.activa && !vigente.activa) config.activadaAt = new Date().toISOString();
+
+  const { error } = await supabase
+    .from(TABLE)
+    .upsert(
+      { clave: CLAVE_PRIORIZACION, valor: config, updated_at: new Date().toISOString() },
+      { onConflict: "clave" },
+    );
+  if (error) throw new Error(`Error al guardar config de priorización: ${error.message}`);
+  return config;
+}

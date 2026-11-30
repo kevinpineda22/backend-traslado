@@ -1,0 +1,39 @@
+[
+  {
+    "cantidad_despachador": null,
+    "cantidad_auditor": null,
+    "agotado": false,
+    "motivo": null,
+    "recolectado_por": null,
+    "no_recibido": false,
+    "factor": 1,
+    "codigo_item": "1",
+    "descripcion": "ITEM 1",
+    "unidad_medida": "UND",
+    "rotacion": "N/A",
+    "grupo": "G1",
+    "categoria": null,
+    "stock_origen": 30,
+    "stock_destino": 12,
+    "consumo_destino": 3,
+    "stock_seguridad": 9,
+    "sugerido": 38,
+    "cantidad_admin": 38,
+    "peso_unitario": 250
+  },
+  {
+    "cantidad_despachador": null,
+    "cantidad_auditor": null,
+    "agotado": false,
+    "motivo": null,
+    "recolectado_por": null,
+    "no_recibido": false,
+    "factor": 1,
+    "codigo_item": "2",
+    "descripcion": "ITEM 2",
+    "grupo": null,
+    "categoria": null,
+    "cantidad_admin": 5,
+    "peso_unitario": null
+  }
+]

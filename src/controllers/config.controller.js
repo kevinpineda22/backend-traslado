@@ -25,3 +25,29 @@ export async function guardar(req, res, next) {
     next(error);
   }
 }
+
+/**
+ * GET /api/config/priorizacion
+ * Config de la priorización segmentada de Llano (bandera `activa` + umbrales).
+ */
+export async function obtenerPriorizacion(_req, res, next) {
+  try {
+    const data = await ConfigModel.obtenerPriorizacion();
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * PUT /api/config/priorizacion
+ * Guarda la config. Body parcial: lo que no viene conserva su valor vigente.
+ */
+export async function guardarPriorizacion(req, res, next) {
+  try {
+    const data = await ConfigModel.guardarPriorizacion(req.body);
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}

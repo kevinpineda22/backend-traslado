@@ -1,0 +1,73 @@
+[
+  {
+    "codigo_item": "2000",
+    "descripcion": "Producto 0",
+    "unidad_medida": "UND",
+    "factor": 1,
+    "cantidad_admin": 10,
+    "cantidad_despachador": 4,
+    "cantidad_auditor": null,
+    "agotado": false,
+    "motivo": "surtido_parcial",
+    "recolectado_por": "x@merkahorrosas.com",
+    "no_recibido": false,
+    "cantidad_suelta": 4,
+    "motivo_nota": null
+  },
+  {
+    "codigo_item": "2001",
+    "descripcion": "Producto 1",
+    "unidad_medida": "UND",
+    "factor": 1,
+    "cantidad_admin": 10,
+    "cantidad_despachador": 0,
+    "cantidad_auditor": null,
+    "agotado": true,
+    "motivo": "sin_stock",
+    "recolectado_por": null,
+    "no_recibido": false,
+    "cantidad_suelta": 0,
+    "motivo_nota": null
+  },
+  {
+    "codigo_item": "2002",
+    "descripcion": "Producto 2",
+    "unidad_medida": "UND",
+    "factor": 1,
+    "cantidad_admin": 10,
+    "cantidad_despachador": 0,
+    "cantidad_auditor": null,
+    "agotado": false,
+    "motivo": "inventario_inflado",
+    "recolectado_por": null,
+    "no_recibido": false,
+    "cantidad_suelta": 0,
+    "motivo_nota": null
+  },
+  {
+    "codigo_item": "2003",
+    "descripcion": "Producto 3",
+    "unidad_medida": "UND",
+    "factor": 1,
+    "cantidad_admin": 10,
+    "cantidad_despachador": 0,
+    "cantidad_auditor": null,
+    "agotado": false,
+    "motivo": "Corta fecha",
+    "recolectado_por": null,
+    "no_recibido": false
+  },
+  {
+    "codigo_item": "2004",
+    "descripcion": "Producto 4",
+    "unidad_medida": "UND",
+    "factor": 1,
+    "cantidad_admin": 10,
+    "cantidad_despachador": 10,
+    "cantidad_auditor": null,
+    "agotado": false,
+    "motivo": null,
+    "recolectado_por": "x@merkahorrosas.com",
+    "no_recibido": false
+  }
+]

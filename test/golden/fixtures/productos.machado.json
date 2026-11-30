@@ -1,0 +1,110 @@
+{
+  "data": [
+    {
+      "codigo_item": "1",
+      "rowKey": "1",
+      "multi_um": false,
+      "descripcion": "ITEM 1",
+      "clase": null,
+      "capacidad": 50,
+      "dias_capacidad": 16.666666666666668,
+      "rotacion": "N/A",
+      "unidad_medida": "UND",
+      "unidades": [
+        "UND"
+      ],
+      "unidadesDetalle": [
+        {
+          "unidad": "UND",
+          "factor": 1
+        }
+      ],
+      "volumen": null,
+      "criterios": {
+        "CAM": "PORTAFOLIO ACTIVO MACHADO"
+      },
+      "inventario_origen": 30,
+      "disponible_origen": 30,
+      "inventario_destino": 12,
+      "sin_registro_destino": false,
+      "portafolio_extra": false,
+      "sin_registro_origen": false,
+      "consumo_destino": 3,
+      "dias_inventario": 4,
+      "necesidad": 38,
+      "faltante": 8,
+      "sugerido": 38
+    },
+    {
+      "codigo_item": "2",
+      "rowKey": "2",
+      "multi_um": false,
+      "descripcion": "ITEM 2",
+      "clase": null,
+      "capacidad": 20,
+      "dias_capacidad": null,
+      "rotacion": "N/A",
+      "unidad_medida": "UND",
+      "unidades": [
+        "UND"
+      ],
+      "unidadesDetalle": [
+        {
+          "unidad": "UND",
+          "factor": 1
+        }
+      ],
+      "volumen": null,
+      "criterios": {
+        "CAM": "PORTAFOLIO ACTIVO MACHADO"
+      },
+      "inventario_origen": 5,
+      "disponible_origen": 5,
+      "inventario_destino": 0,
+      "sin_registro_destino": false,
+      "portafolio_extra": false,
+      "sin_registro_origen": false,
+      "consumo_destino": 0,
+      "dias_inventario": null,
+      "necesidad": 20,
+      "faltante": 15,
+      "sugerido": 20
+    },
+    {
+      "codigo_item": "3",
+      "rowKey": "3",
+      "multi_um": false,
+      "descripcion": "ITEM 3",
+      "clase": null,
+      "capacidad": 60,
+      "dias_capacidad": 6.666666666666667,
+      "rotacion": "N/A",
+      "unidad_medida": "UND",
+      "unidades": [
+        "UND"
+      ],
+      "unidadesDetalle": [
+        {
+          "unidad": "UND",
+          "factor": 1
+        }
+      ],
+      "volumen": null,
+      "criterios": {
+        "CAM": "PORTAFOLIO ACTIVO MACHADO"
+      },
+      "inventario_origen": 100,
+      "disponible_origen": 100,
+      "inventario_destino": 80,
+      "sin_registro_destino": false,
+      "portafolio_extra": false,
+      "sin_registro_origen": false,
+      "consumo_destino": 9,
+      "dias_inventario": 8.88888888888889,
+      "necesidad": 0,
+      "faltante": 0,
+      "sugerido": 0
+    }
+  ],
+  "ocultos_sin_origen": []
+}

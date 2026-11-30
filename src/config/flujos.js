@@ -87,6 +87,11 @@ export const FLUJOS = {
     // criterio ("CATEGORIA TIPO A" → A) y el sugerido usa las cadencias del flujo;
     // `null` = sin clasificación (sugerido = capacidad − inventario).
     clasificacion: { plan: "CAT" },
+    // Capacidad `priorizacion` (buckets de prioridad, publicación por partes, cola por
+    // usuario). Es EXCLUSIVA de Llano: Machado y General no la declaran y `listarFlujos`
+    // no emite la llave, así que su salida no cambia. Declararla NO la enciende: además
+    // hace falta la bandera `activa` de la config `priorizacion` (ver `usaPriorizacion`).
+    priorizacion: true,
   },
   // Machado: misma pantalla y flujo que Llano (capacidad por Excel, auto-clasificación
   // de pendientes, "enviar por partes"), pero con SU portafolio y SIN clasificación A/B/C
@@ -172,5 +177,8 @@ export function listarFlujos() {
     clasifica: Boolean(f.clasificacion),
     origen: { codigo: f.origen, nombre: nombreSede(f.origen) },
     destinos: f.destinos.map((d) => ({ codigo: d, nombre: nombreSede(d) })),
+    // La llave solo se emite cuando es true: la respuesta de Machado y General
+    // tiene que seguir siendo idéntica byte a byte (tests golden).
+    ...(f.priorizacion === true ? { priorizacion: true } : {}),
   }));
 }

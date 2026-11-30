@@ -297,6 +297,26 @@ const configSchema = z.object({
   }),
 });
 
+// Config de priorización segmentada (Llano). Todo opcional: un guardado parcial
+// conserva lo vigente. `activadaAt` NO se acepta: lo sella el modelo.
+const priorizacionConfigSchema = z.object({
+  activa: z.boolean().optional(),
+  diasRotacion: z.number().positive("diasRotacion debe ser mayor a 0").optional(),
+  umbralRevision: z
+    .number()
+    .gt(0, "umbralRevision debe ser mayor a 0")
+    .lte(1, "umbralRevision no puede superar 1 (100%)")
+    .optional(),
+  cupoInicial: z.number().positive("cupoInicial debe ser mayor a 0").optional(),
+  cupoExtra: z.number().positive("cupoExtra debe ser mayor a 0").optional(),
+  riesgo: z
+    .object({
+      veces: z.number().positive().optional(),
+      ventana: z.number().positive().optional(),
+    })
+    .optional(),
+});
+
 // Config de alertas por inactividad.
 // Las horas se exigen > 0: un umbral de 0 dispararía la alerta en el mismo barrido
 // en que el traslado se creó, o inactivaría todo el pool de una pasada.
@@ -473,4 +493,5 @@ export const validators = {
   capacidadUno: validate(capacidadUnoSchema),
   portafolioExtra: validate(portafolioExtraSchema),
   config: validate(configSchema),
+  configPriorizacion: validate(priorizacionConfigSchema),
 };

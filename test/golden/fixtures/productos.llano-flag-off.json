@@ -1,0 +1,148 @@
+{
+  "data": [
+    {
+      "codigo_item": "10",
+      "rowKey": "10",
+      "multi_um": false,
+      "descripcion": "ITEM 10",
+      "clase": "A",
+      "capacidad": 30,
+      "dias_capacidad": 7.5,
+      "rotacion": "N/A",
+      "unidad_medida": "UND",
+      "unidades": [
+        "UND"
+      ],
+      "unidadesDetalle": [
+        {
+          "unidad": "UND",
+          "factor": 1
+        }
+      ],
+      "volumen": null,
+      "criterios": {
+        "CAT": "CATEGORIA TIPO A",
+        "CAM": ""
+      },
+      "inventario_origen": 40,
+      "disponible_origen": 40,
+      "inventario_destino": 0,
+      "sin_registro_destino": false,
+      "portafolio_extra": false,
+      "sin_registro_origen": false,
+      "consumo_destino": 4,
+      "dias_inventario": 0,
+      "necesidad": 30,
+      "faltante": 0,
+      "sugerido": 30
+    },
+    {
+      "codigo_item": "11",
+      "rowKey": "11",
+      "multi_um": false,
+      "descripcion": "ITEM 11",
+      "clase": "B",
+      "capacidad": 24,
+      "dias_capacidad": 12,
+      "rotacion": "N/A",
+      "unidad_medida": "UND",
+      "unidades": [
+        "UND"
+      ],
+      "unidadesDetalle": [
+        {
+          "unidad": "UND",
+          "factor": 1
+        }
+      ],
+      "volumen": null,
+      "criterios": {
+        "CAT": "CATEGORIA TIPO B",
+        "CAM": ""
+      },
+      "inventario_origen": 40,
+      "disponible_origen": 40,
+      "inventario_destino": 6,
+      "sin_registro_destino": false,
+      "portafolio_extra": false,
+      "sin_registro_origen": false,
+      "consumo_destino": 2,
+      "dias_inventario": 3,
+      "necesidad": 18,
+      "faltante": 0,
+      "sugerido": 18
+    },
+    {
+      "codigo_item": "12",
+      "rowKey": "12",
+      "multi_um": false,
+      "descripcion": "ITEM 12",
+      "clase": "C",
+      "capacidad": 10,
+      "dias_capacidad": 10,
+      "rotacion": "N/A",
+      "unidad_medida": "UND",
+      "unidades": [
+        "UND"
+      ],
+      "unidadesDetalle": [
+        {
+          "unidad": "UND",
+          "factor": 1
+        }
+      ],
+      "volumen": null,
+      "criterios": {
+        "CAT": "CATEGORIA TIPO C",
+        "CAM": ""
+      },
+      "inventario_origen": 40,
+      "disponible_origen": 40,
+      "inventario_destino": 0,
+      "sin_registro_destino": false,
+      "portafolio_extra": false,
+      "sin_registro_origen": false,
+      "consumo_destino": 1,
+      "dias_inventario": 0,
+      "necesidad": 10,
+      "faltante": 0,
+      "sugerido": 10
+    },
+    {
+      "codigo_item": "13",
+      "rowKey": "13",
+      "multi_um": false,
+      "descripcion": "ITEM 13",
+      "clase": "ninguno",
+      "capacidad": 15,
+      "dias_capacidad": 3,
+      "rotacion": "N/A",
+      "unidad_medida": "UND",
+      "unidades": [
+        "UND"
+      ],
+      "unidadesDetalle": [
+        {
+          "unidad": "UND",
+          "factor": 1
+        }
+      ],
+      "volumen": null,
+      "criterios": {
+        "CAT": "SIN CLASIFICACION",
+        "CAM": ""
+      },
+      "inventario_origen": 40,
+      "disponible_origen": 40,
+      "inventario_destino": 3,
+      "sin_registro_destino": false,
+      "portafolio_extra": false,
+      "sin_registro_origen": false,
+      "consumo_destino": 5,
+      "dias_inventario": 0.6,
+      "necesidad": 22,
+      "faltante": 0,
+      "sugerido": 22
+    }
+  ]
+}

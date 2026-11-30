@@ -5,7 +5,11 @@ import {
 } from "./sugerido.service.js";
 import { leerBodegas, leerBodegasItems } from "./snapshot.service.js";
 import { mapaCapacidades, factoresDeItem } from "../models/Capacidad.model.js";
-import { obtener as obtenerConfig } from "../models/Config.model.js";
+import {
+  obtener as obtenerConfig,
+  obtenerPriorizacion,
+} from "../models/Config.model.js";
+import { calcularBucket } from "./priorizacionBuckets.js";
 import { codigosDe as extrasDe } from "../models/PortafolioExtra.model.js";
 import { porCodigos as catalogoPorCodigos } from "../models/Catalogo.model.js";
 import { supabase } from "../config/supabase.js";
@@ -410,6 +414,16 @@ export async function clasesLlanoDeItems(destino, codigos) {
 }
 
 /**
+ * ¿Aplica la priorización segmentada? Exige las DOS cosas: que el flujo declare la
+ * capacidad (`priorizacion: true`, hoy solo Llano) y que la bandera `activa` de la
+ * config esté prendida. Sin cualquiera de las dos, el flujo se comporta como antes
+ * del cambio. Es pura: quien la llama lee la config.
+ */
+export function usaPriorizacion(flujo, configPriorizacion) {
+  return flujo?.priorizacion === true && configPriorizacion?.activa === true;
+}
+
+/**
  * Regla del flujo de un destino (portafolio y clasificación, ver config/flujos.js).
  * Un destino sin flujo cae en las de Llano, el comportamiento histórico de esta función.
  */
@@ -601,6 +615,12 @@ export async function getProductosLlano({ origen, destino, cadencias }) {
     // a Llano cubre un flujo A/B/C nuevo al que todavía no se le sumó clave en la config.
     const flujo = reglasDe(destino);
     const cadenciasEfectivas = cadencias || config[flujo.id] || config.llano;
+    // Priorización segmentada: solo se consulta su config en un flujo que declara la
+    // capacidad (Llano). Machado y General ni la leen, así que su salida no cambia.
+    const priorizar = usaPriorizacion(
+      flujo,
+      flujo.priorizacion === true ? await obtenerPriorizacion() : null,
+    );
 
     const oMap = new Map();
     const dMap = new Map();
@@ -821,6 +841,17 @@ export async function getProductosLlano({ origen, destino, cadencias }) {
           necesidad,
           faltante,
           sugerido,
+          // Bucket de prioridad (1-9) y stock de seguridad. Es del CÓDIGO: todas las
+          // filas de UM de un mismo ítem comparten inventario, consumo y clase, así que
+          // calculan el mismo valor. Solo con la priorización activa.
+          ...(priorizar
+            ? calcularBucket({
+                clase,
+                inventario: inventarioDestino,
+                consumo: consumoDestino,
+                cadencias: cadenciasEfectivas,
+              })
+            : {}),
         });
       }
     }
