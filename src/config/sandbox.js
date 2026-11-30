@@ -57,6 +57,45 @@ export function sandboxOn() {
   return sandboxActivo() && permitido();
 }
 
+/* =============================================
+   PRIORIZACIÓN FORZADA (solo local)
+
+   `TRASLADOS_PRIORIZACION_FORZADA=true` hace que ESTE proceso trate la bandera
+   global `priorizacion.activa` como prendida, sin tocar la tabla de config (que
+   es compartida con producción y debe seguir apagada). Sirve para probar la cola
+   de Llano a mano.
+
+   Solo funciona con `TRASLADOS_SANDBOX=true` (y fuera de producción, ver
+   `sandboxOn`): con una sola variable no se puede activar en producción. Se
+   aplica en `ConfigModel.obtenerPriorizacion`, único punto de lectura.
+
+   Arranque local:
+     TRASLADOS_SANDBOX=true TRASLADOS_PRIORIZACION_FORZADA=true npm start
+   ============================================= */
+
+const forzadaPedida = () =>
+  String(process.env.TRASLADOS_PRIORIZACION_FORZADA || "").toLowerCase() === "true";
+
+/**
+ * ¿Hay que forzar `priorizacion.activa` en este proceso? Exige el sandbox y
+ * nunca corre en Vercel: si a un deploy le faltara NODE_ENV, el resguardo de
+ * `permitido()` no alcanzaría solo.
+ */
+export function priorizacionForzada() {
+  if (process.env.VERCEL) return false;
+  return forzadaPedida() && sandboxOn();
+}
+
+/** Mensaje de arranque para la variable, o null si no está puesta. */
+export function avisoPriorizacionForzada() {
+  if (!forzadaPedida()) return null;
+  return priorizacionForzada()
+    ? "🧪 PRIORIZACION FORZADA (solo local) — la bandera priorizacion.activa se trata como " +
+        "prendida en este proceso; la BD no se modifica."
+    : "⚠️  TRASLADOS_PRIORIZACION_FORZADA se IGNORA: exige TRASLADOS_SANDBOX=true " +
+        "(y fuera de producción). La priorización usa la bandera real de la BD.";
+}
+
 const DIR = path.resolve(process.cwd(), "cache-data", "sandbox");
 
 /**

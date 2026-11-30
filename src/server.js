@@ -5,7 +5,7 @@ import morgan from "morgan";
 import "dotenv/config";
 
 import routes from "./routes/index.js";
-import { sandboxOn } from "./config/sandbox.js";
+import { sandboxOn, avisoPriorizacionForzada } from "./config/sandbox.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 
 const app = express();
@@ -70,6 +70,10 @@ if (process.env.NODE_ENV !== "production") {
         : "🚨 SANDBOX OFF — los correos salen a compras/inventarios y las " +
             "requisiciones se importan a SIESA de verdad. (TRASLADOS_SANDBOX=true para probar)",
     );
+
+    // Junto al estado del sandbox: la priorización forzada (o el aviso de que se ignora).
+    const avisoForzada = avisoPriorizacionForzada();
+    if (avisoForzada) console.log(avisoForzada);
   });
 }
 

@@ -32,7 +32,8 @@ export async function guardar(req, res, next) {
  */
 export async function obtenerPriorizacion(_req, res, next) {
   try {
-    const data = await ConfigModel.obtenerPriorizacion();
+    // Valor REAL de la BD (no el override local): el admin no debe ver ni re-guardar el forzado.
+    const data = await ConfigModel.leerPriorizacionBD();
     res.json({ ok: true, data });
   } catch (error) {
     next(error);

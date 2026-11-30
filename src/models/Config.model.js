@@ -1,4 +1,5 @@
 import { supabase } from "../config/supabase.js";
+import { priorizacionForzada } from "../config/sandbox.js";
 
 /* =============================================
    Configuración editable desde el admin.
@@ -238,8 +239,8 @@ export function sanearPriorizacion(v) {
   };
 }
 
-/** Config de priorización vigente, completada con defaults (fila ausente = apagada). */
-export async function obtenerPriorizacion() {
+/** Lee la config tal cual está en la BD (sin override local). Lanza si la lectura falla. */
+export async function leerPriorizacionBD() {
   const { data, error } = await supabase
     .from(TABLE)
     .select("valor")
@@ -247,6 +248,18 @@ export async function obtenerPriorizacion() {
     .maybeSingle();
   if (error) throw new Error(`Error al leer config de priorización: ${error.message}`);
   return sanearPriorizacion(data?.valor || {});
+}
+
+/**
+ * Config de priorización vigente, completada con defaults (fila ausente = apagada).
+ *
+ * Único punto de lectura que consume el resto del sistema. Con
+ * TRASLADOS_PRIORIZACION_FORZADA (+ sandbox) pisa SOLO `activa` en memoria; si la
+ * lectura falla lanza igual (no se fabrica una config).
+ */
+export async function obtenerPriorizacion() {
+  const config = await leerPriorizacionBD();
+  return priorizacionForzada() ? { ...config, activa: true } : config;
 }
 
 /**
@@ -258,7 +271,8 @@ export async function obtenerPriorizacion() {
  * prendida, se conserva. Apagar la bandera no lo borra.
  */
 export async function guardarPriorizacion(entrada) {
-  const vigente = await obtenerPriorizacion();
+  // Lectura REAL de la BD: el override local nunca se persiste.
+  const vigente = await leerPriorizacionBD();
   const fusion = {
     ...vigente,
     ...(entrada || {}),
