@@ -179,6 +179,11 @@ const recolectarSchema = z.object({
         // que no nombra, y sin ella el backend volvería a deducir lo suelto desde
         // un total armado en el celular — justo lo que pisa a un compañero.
         cantidad_suelta: z.number().min(0, "cantidad_suelta no puede ser negativa").optional(),
+        // Unidad en la que el celular contó `cantidad` / `cantidad_suelta` (044).
+        // Si el renglón pasó a UND mientras esto esperaba en la cola, el backend
+        // lo multiplica en vez de guardar "1" donde había una paca de 25.
+        unidad_conteo: z.string().trim().min(1).max(20).optional(),
+        factor_conteo: z.number().positive().optional(),
       }).refine((it) => it.motivo !== "en_custodia" || Boolean(it.motivo_nota), {
         message: "El motivo En custodia necesita una nota",
         path: ["motivo_nota"],
@@ -201,6 +206,11 @@ const asignarContenedorSchema = z.object({
         contenedor_id: z.string().uuid(),
         item_id: z.string().uuid(),
         cantidad: z.number().min(0, "cantidad no puede ser negativa"),
+        // Unidad en la que viene `cantidad` (044). Opcional: el panel viejo no la
+        // manda y se asume la del renglón. DEBE estar declarada: Zod descarta lo
+        // que no nombra, y sin ella una fila vieja en P25 se guardaría como UND.
+        unidad_medida: z.string().trim().min(1).max(20).optional(),
+        factor: z.number().positive().optional(),
       }),
     )
     .min(1),

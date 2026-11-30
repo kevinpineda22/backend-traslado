@@ -61,6 +61,24 @@ export async function asignar(req, res, next) {
   }
 }
 
+/**
+ * POST /api/despachos/:id/items/:itemId/pasar-a-und  (044)
+ * Body: { despachador_id }
+ * Resp: { ok, data: { convertido, factor, unidad_anterior, item } }
+ */
+export async function pasarRenglonAUnd(req, res, next) {
+  try {
+    const data = await ContenedoresService.pasarRenglonAUnd(
+      req.params.id,
+      req.params.itemId,
+      req.body.despachador_id ?? null,
+    );
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
 /** POST /api/despachos/:id/contenedores/:cid/cerrar */
 export async function cerrar(req, res, next) {
   try {

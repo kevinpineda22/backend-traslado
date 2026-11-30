@@ -182,8 +182,8 @@ export async function estadisticasMotivos() {
  * @throws 409 RENGLON_TOMADO si el renglón ya lo está contando otra persona
  * @throws 409 RENGLON_FUERA_DEL_DESPACHO si el renglón no es (o dejó de ser) del despacho
  */
-export async function updateCantidadDespachador(itemId, cantidad, agotado = false, motivo = null, nueva_um = null, nueva_cant_admin = null, nuevo_factor = null, recolectadoPor = null, despachoId = null, cantidadSuelta = null, motivoNota = null) {
-  const pedidoEscritura = { itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota };
+export async function updateCantidadDespachador(itemId, cantidad, agotado = false, motivo = null, nueva_um = null, nueva_cant_admin = null, nuevo_factor = null, recolectadoPor = null, despachoId = null, cantidadSuelta = null, motivoNota = null, conteo = null) {
+  const pedidoEscritura = { itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota, conteo };
 
   // Dos vueltas alcanzan: la segunda relee el renglón y, si lo que cambió fue el
   // dueño o el despacho, lanza el error que corresponde. Si vuelve a perder la
@@ -202,6 +202,32 @@ export async function updateCantidadDespachador(itemId, cantidad, agotado = fals
   throw e;
 }
 
+const esUnd = (um) => String(um || "UND").trim().toUpperCase() === "UND";
+
+/**
+ * Por cuánto multiplicar un conteo que llega de la cola del celular (044).
+ *
+ * Un solo caso, y es real: el celular contó lo suelto en P25 ("1"), el POST se
+ * quedó en la cola sin señal, y mientras tanto otro celular pasó el renglón a
+ * UND por una paca incompleta. Escrito tal cual, ese "1" sería 1 unidad donde
+ * había 25. Con la unidad del conteo a mano (`unidad_conteo`), se multiplica.
+ *
+ * Cualquier otra diferencia se escribe como siempre (factor 1): rechazarla
+ * trabaría el lote entero en la cola del celular, y ese lote lleva conteos de
+ * otros productos que sí están bien.
+ *
+ * @param {{unidad_medida?:string, factor?:number}} renglon - como está HOY en la base
+ * @param {{unidad?:string, factor?:number}|null} conteo - en qué contó el celular
+ */
+export function factorDeCuadre(renglon, conteo) {
+  if (!conteo?.unidad) return 1;
+  const umConteo = String(conteo.unidad).trim().toUpperCase();
+  const umRenglon = String(renglon?.unidad_medida || "UND").trim().toUpperCase();
+  if (umConteo === umRenglon) return 1;
+  if (esUnd(umRenglon) && !esUnd(umConteo)) return Number(conteo.factor) > 1 ? Number(conteo.factor) : 1;
+  return 1;
+}
+
 /** Error de un renglón que no pertenece (o ya no) al despacho de la escritura. */
 function renglonFueraDelDespacho(itemId, despachoId) {
   const e = createError(
@@ -218,11 +244,11 @@ function renglonFueraDelDespacho(itemId, despachoId) {
  * Un intento de escritura. Devuelve la fila escrita, o `null` si el renglón cambió
  * entre la lectura y la escritura (el llamador reintenta y la relectura decide).
  */
-async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota }) {
+async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota, conteo }) {
   // Traer cantidad_admin para validar el tope superior contra el valor real en BD.
   let lectura = supabase
     .from(TABLE)
-    .select("cantidad_admin, unidad_medida, recolectado_por, despacho_id, cantidad_despachador")
+    .select("cantidad_admin, unidad_medida, factor, recolectado_por, despacho_id, cantidad_despachador")
     .eq("id", itemId);
   if (despachoId) lectura = lectura.eq("despacho_id", despachoId);
   const { data: item, error: errGet } = await lectura.maybeSingle();
@@ -266,21 +292,35 @@ async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo,
     );
   }
   if (enContenedores > 0 && cambiaUm) {
+    // Paca incompleta (044): pasar a UND sí se puede, porque las canastillas se
+    // convierten junto con el renglón en una sola transacción. Se convierte y se
+    // devuelve null para que la vuelta siguiente relea el renglón ya en UND.
+    if (esUnd(nueva_um) && (Number(item.factor) || 1) > 1) {
+      const res = await ContenedorModel.pasarRenglonAUnd(itemId, item.despacho_id);
+      if (!res?.ok) throw renglonFueraDelDespacho(itemId, item.despacho_id);
+      return null;
+    }
     throw createError(
       422,
       "Este producto ya está en contenedores: no se le puede cambiar la unidad. Sacalo primero de los contenedores.",
     );
   }
 
+  // El celular contó en una unidad que el renglón ya no tiene (044): ver cuadrarConteo.
+  const k = cambiaUm ? 1 : factorDeCuadre(item, conteo);
+  const cantidadCuadrada = (Number(cantidad) || 0) * k;
+  const sueltaCuadrada =
+    cantidadSuelta !== null && cantidadSuelta !== undefined ? (Number(cantidadSuelta) || 0) * k : null;
+
   // Parte suelta y total. Ver el encabezado.
   const suelta =
-    cantidadSuelta !== null && cantidadSuelta !== undefined
-      ? Math.max(0, Number(cantidadSuelta) || 0)
-      : (Number(cantidad) || 0) - enContenedores;
+    sueltaCuadrada !== null
+      ? Math.max(0, sueltaCuadrada)
+      : cantidadCuadrada - enContenedores;
   if (suelta < 0) {
     throw createError(
       422,
-      `Este producto tiene ${enContenedores} en contenedores: el total no puede quedar en ${Number(cantidad) || 0}. Para bajarlo, sacalo del contenedor.`,
+      `Este producto tiene ${enContenedores} en contenedores: el total no puede quedar en ${cantidadCuadrada}. Para bajarlo, sacalo del contenedor.`,
     );
   }
   const cant = suelta + enContenedores;

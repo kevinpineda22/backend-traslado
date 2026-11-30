@@ -28,6 +28,109 @@ function error(status, mensaje, codigo, extra = {}) {
   return e;
 }
 
+/** Lo que hace falta de un renglón para validar y cuadrar una asignación. */
+const COLUMNAS_RENGLON =
+  "id, despacho_id, unidad_medida, factor, cantidad_admin, cantidad_suelta, cantidad_despachador, descripcion, motivo";
+
+const esUnd = (um) => String(um || "UND").trim().toUpperCase() === "UND";
+
+async function leerRenglon(despachoId, itemId) {
+  const { data, error: err } = await supabase
+    .from("traslados_items")
+    .select(COLUMNAS_RENGLON)
+    .eq("id", itemId)
+    .eq("despacho_id", despachoId)
+    .maybeSingle();
+  if (err) throw new Error(`Error al leer el producto: ${err.message}`);
+  return data || null;
+}
+
+/**
+ * Pone la cantidad de una asignación en la unidad ACTUAL del renglón (044).
+ *
+ * El panel nuevo manda con cada fila la unidad en la que está expresada
+ * (`unidad_medida`, `factor`). Sin ella (panel viejo) se asume la del renglón,
+ * que es como funcionaba antes. Tres casos:
+ *
+ *   · Misma unidad → tal cual.
+ *   · La fila viene en UND y el renglón está en un empaque (P25) → se pidió contar
+ *     una paca incompleta: el renglón pasa a UND con todo lo que ya tenía
+ *     (`traslados_renglon_a_und`, una sola transacción) y la fila entra tal cual.
+ *   · El renglón ya está en UND y la fila viene en el empaque → es una fila vieja
+ *     de la cola de algún celular, contada antes de la conversión: se multiplica
+ *     por su factor. Escribirla tal cual guardaría "1" donde había 25.
+ *
+ * Cualquier otra combinación (P15 contra P30) se rechaza: el panel no la ofrece
+ * y adivinar la conversión entre dos empaques es como se inflaron totales antes.
+ *
+ * @returns {Promise<{cantidad:number, renglon:object, rechazo?:{codigo:string, error:string}}>}
+ */
+async function cuadrarUnidad(despachoId, renglon, fila) {
+  const cantidad = Math.max(0, Number(fila.cantidad) || 0);
+  if (!fila.unidad_medida) return { cantidad, renglon };
+
+  const umFila = String(fila.unidad_medida).trim().toUpperCase();
+  const umRenglon = String(renglon.unidad_medida || "UND").trim().toUpperCase();
+  if (umFila === umRenglon) return { cantidad, renglon };
+
+  if (esUnd(umFila) && (Number(renglon.factor) || 1) > 1) {
+    const res = await ContenedorModel.pasarRenglonAUnd(renglon.id, despachoId);
+    if (!res?.ok) {
+      return {
+        cantidad,
+        renglon,
+        rechazo: {
+          codigo: "RENGLON_FUERA_DEL_DESPACHO",
+          error: "Este producto ya no es parte de este traslado (se movió a otra parte o se quitó).",
+        },
+      };
+    }
+    return { cantidad, renglon: (await leerRenglon(despachoId, renglon.id)) || renglon };
+  }
+
+  if (esUnd(umRenglon)) {
+    return { cantidad: cantidad * (Number(fila.factor) || 1), renglon };
+  }
+
+  return {
+    cantidad,
+    renglon,
+    rechazo: {
+      codigo: "UNIDAD_DISTINTA",
+      error: `"${renglon.descripcion || "Este producto"}" está en ${umRenglon} y se intentó guardar en ${umFila}. Vuelva a escanearlo.`,
+    },
+  };
+}
+
+/**
+ * Pasa un renglón a UND (044): la paca incompleta. Lo pedido, lo suelto, el total
+ * y lo de cada canastilla se multiplican por el factor en una sola transacción.
+ *
+ * Lo pide el panel ANTES de meter las unidades en la canastilla, con señal, para
+ * que el celular relea el renglón y las canastillas ya convertidos. Si lo hiciera
+ * solo la cola de `asignar`, la pantalla mezclaría unidades hasta la próxima
+ * relectura — y sin señal, por mucho rato.
+ *
+ * @returns {Promise<{convertido:boolean, factor:number, unidad_anterior?:string, item:object|null}>}
+ */
+export async function pasarRenglonAUnd(despachoId, itemId, despachadorId) {
+  await DespachoModel.assertPuedeRecolectar(despachoId, despachadorId);
+  const res = await ContenedorModel.pasarRenglonAUnd(itemId, despachoId);
+  if (!res?.ok) {
+    throw error(
+      409,
+      "Este producto ya no es parte de este traslado (se movió a otra parte o se quitó).",
+      res?.codigo || "RENGLON_FUERA_DEL_DESPACHO",
+    );
+  }
+  return {
+    convertido: Boolean(res.convertido),
+    factor: Number(res.factor) || 1,
+    unidad_anterior: res.unidad_anterior || null,
+    item: await leerRenglon(despachoId, itemId),
+  };
+}
+
 /** El contenedor del despacho o 404. */
 async function contenedorDe(despachoId, contenedorId) {
   const c = await ContenedorModel.buscar(despachoId, contenedorId);
@@ -105,7 +208,7 @@ export async function asignar(despachoId, despachadorId, asignaciones = []) {
   const itemIds = [...new Set(unicas.map((a) => a.item_id))];
   const { data: renglones, error: errItems } = await supabase
     .from("traslados_items")
-    .select("id, despacho_id, cantidad_admin, cantidad_suelta, cantidad_despachador, descripcion, motivo")
+    .select(COLUMNAS_RENGLON)
     .in("id", itemIds.length ? itemIds : ["00000000-0000-0000-0000-000000000000"])
     .eq("despacho_id", despachoId);
   if (errItems) throw new Error(`Error al leer los productos: ${errItems.message}`);
@@ -130,7 +233,7 @@ export async function asignar(despachoId, despachadorId, asignaciones = []) {
       );
       continue;
     }
-    const r = renglonPorId.get(a.item_id);
+    let r = renglonPorId.get(a.item_id);
     if (!r) {
       rechazar(
         a,
@@ -140,7 +243,17 @@ export async function asignar(despachoId, despachadorId, asignaciones = []) {
       continue;
     }
 
-    const cantidad = Math.max(0, Number(a.cantidad) || 0);
+    // ¿En qué unidad viene la cantidad? (044) Ver `cuadrarUnidad`.
+    const cuadre = await cuadrarUnidad(despachoId, r, a);
+    if (cuadre.rechazo) {
+      rechazar(a, cuadre.rechazo.codigo, cuadre.rechazo.error);
+      continue;
+    }
+    if (cuadre.renglon !== r) {
+      r = cuadre.renglon;
+      renglonPorId.set(r.id, r);
+    }
+    const cantidad = cuadre.cantidad;
 
     // Tope contra lo que hay AHORA en la base: lo suelto + los OTROS contenedores.
     const filas = await ContenedorModel.asignacionesDeItems([r.id]);
