@@ -18,6 +18,9 @@ import { enviarRequisicion } from "./requisicion.service.js";
 import { consultaConfigurada } from "./siesaTransito.consulta.js";
 import { getStockLote } from "./siesaStock.service.js";
 import { fichaDeItem } from "./siesa.service.js";
+// Namespace: la foto de priorización y la revisión de buckets (solo Llano, solo con la
+// bandera encendida). Con la bandera apagada ninguna función de acá toca la base.
+import * as Priorizacion from "./priorizacion.service.js";
 // Namespace a propósito, no import con nombre: los tests de recepción y
 // contenedores mockean siesa.service.js con una lista fija de exports, y un import
 // con nombre que el mock no trae hace fallar el import del servicio ENTERO (se
@@ -145,7 +148,23 @@ export async function marcarItemsSiesaOmitido(id, itemIds, omitido, correo) {
  * Crear un despacho nuevo.
  */
 export async function crear(payload) {
-  return DespachoModel.create(payload);
+  const { universo, ...resto } = payload;
+  // Llano con priorización activa: foto de clase/bucket por ítem. En cualquier otro
+  // caso `ctx` es null y los ítems pasan intactos.
+  const ctx = await Priorizacion.contextoPriorizacion(resto.destino);
+  const items = Priorizacion.enriquecerItems(ctx, resto.items);
+  const despacho = await DespachoModel.create({ ...resto, items });
+  // Un despacho que nace "Creado" se publica acá: es el momento de medir la revisión.
+  // Uno que nace "Borrador" todavía no se publicó (ver `finalizarListado`).
+  if (resto.estado !== "Borrador") {
+    await Priorizacion.registrarRevision(ctx, {
+      despachoId: despacho.id,
+      destino: resto.destino,
+      universo,
+      items,
+    });
+  }
+  return despacho;
 }
 
 /* =============================================
@@ -167,11 +186,16 @@ export async function crear(payload) {
  * @returns {Promise<{despacho:object, agregados:number, actualizados:number, creado:boolean}>}
  */
 export async function agregarAlListado(payload) {
-  const { origen, destino, items } = payload;
+  // `universo` solo sirve al publicar; en el borrador no se usa.
+  const { universo: _universo, ...resto } = payload;
+  const { origen, destino } = resto;
+  // Foto de clase/bucket al entrar al listado (Llano con priorización activa).
+  const ctx = await Priorizacion.contextoPriorizacion(destino);
+  const items = Priorizacion.enriquecerItems(ctx, resto.items);
 
   const existente = await DespachoModel.findBorrador(origen, destino);
   if (!existente) {
-    const despacho = await DespachoModel.create({ ...payload, estado: "Borrador" });
+    const despacho = await DespachoModel.create({ ...resto, items, estado: "Borrador" });
     return { despacho, agregados: items.length, actualizados: 0, creado: true };
   }
 
@@ -201,8 +225,13 @@ export async function listarListados() {
  * Finalizar el listado: pasa a "Creado" y recién ahí lo ve el despachador.
  * Es el punto sin retorno del flujo semanal — después de esto no se agregan ítems.
  */
-export async function finalizarListado(id, despachadorId = null) {
-  return DespachoModel.finalizarBorrador(id, { despachadorId });
+export async function finalizarListado(id, despachadorId = null, { universo } = {}) {
+  const despacho = await DespachoModel.finalizarBorrador(id, { despachadorId });
+  // Publicado: se mide qué buckets revisó el admin (Llano con priorización activa).
+  // Los ítems ya traen su bucket, estampado cuando entraron al listado.
+  const ctx = await Priorizacion.contextoPriorizacion(despacho.destino);
+  await Priorizacion.registrarRevision(ctx, { despachoId: id, destino: despacho.destino, universo });
+  return despacho;
 }
 
 /**

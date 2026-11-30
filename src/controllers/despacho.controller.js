@@ -309,6 +309,8 @@ export async function finalizarListado(req, res, next) {
     const data = await DespachoService.finalizarListado(
       req.params.id,
       req.body?.despachador_id ?? null,
+      // Productos por bucket en la lista del admin (priorización de Llano). Opcional.
+      { universo: req.body?.universo },
     );
     res.json({ ok: true, data });
   } catch (error) {

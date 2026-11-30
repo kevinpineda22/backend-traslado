@@ -10,6 +10,7 @@ import integracionesRoutes from "./integraciones.routes.js";
 import sriCapacidadRoutes from "./sriCapacidad.routes.js";
 import catalogoRoutes from "./catalogo.routes.js";
 import portafolioExtraRoutes from "./portafolioExtra.routes.js";
+import priorizacionRoutes from "./priorizacion.routes.js";
 import { verificarEmail } from "../services/email.service.js";
 import { sandboxOn } from "../config/sandbox.js";
 
@@ -27,6 +28,9 @@ router.use("/flota", flotaRoutes);
 // sede (productos agregados a mano que aparecen siempre en la lista de esa sede).
 router.use("/catalogo", catalogoRoutes);
 router.use("/portafolio-extra", portafolioExtraRoutes);
+
+// Priorización segmentada de Llano: rotación de buckets (la config vive en /config/priorizacion).
+router.use("/priorizacion", priorizacionRoutes);
 
 // Capacidad de góndola medida por SRI. Hoy solo expone el dry-run (lectura y
 // reporte); no hay ruta que escriba en `traslados_capacidad`.

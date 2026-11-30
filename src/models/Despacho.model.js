@@ -130,6 +130,24 @@ export async function findById(id) {
 /** Mapea un ítem del payload del admin a la fila de `traslados_items`. */
 function aFilaItem(despachoId, item) {
   return {
+    ...filaBase(despachoId, item),
+    ...fotoPriorizacion(item),
+  };
+}
+
+/**
+ * Foto de la priorización (migración 045): `clase` y `bucket` SOLO cuando el ítem
+ * trae bucket (lo calcula el servicio con la bandera encendida). Sin bucket no se
+ * escribe ninguna de las dos llaves: Machado, General y Llano con la bandera apagada
+ * insertan exactamente las mismas columnas de siempre, y siguen funcionando sin la 045.
+ */
+function fotoPriorizacion(item) {
+  if (item.bucket == null) return {};
+  return { clase: item.clase ?? null, bucket: item.bucket };
+}
+
+function filaBase(despachoId, item) {
+  return {
     despacho_id: despachoId,
     codigo_item: item.codigo_item,
     descripcion: item.descripcion,
@@ -1708,6 +1726,9 @@ export async function agregarItemsBorrador(id, items) {
           // despachador, fuera del orden por grupo.
           grupo: item.grupo ?? null,
           categoria: item.categoria ?? null,
+          // Foto de la priorización: también se refresca (misma razón que el resto
+          // del snapshot). Solo si el ítem la trae; ver `fotoPriorizacion`.
+          ...fotoPriorizacion(item),
         })
         .eq("id", itemId);
       if (error) throw new Error(`Error al actualizar el ítem del listado: ${error.message}`);

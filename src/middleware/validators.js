@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { PLACA_MAX, ERROR_PLACA_LARGA } from "../config/placa.js";
+import { UNIVERSO_MAX } from "../services/priorizacionBuckets.js";
 
 // Ítem tal como lo manda el admin al crear un despacho o al engordar un borrador.
 const itemAdminSchema = z.object({
@@ -15,6 +16,9 @@ const itemAdminSchema = z.object({
   consumo_destino: z.number().optional(),
   stock_seguridad: z.number().optional(),
   sugerido: z.number().optional(),
+  // Clase A/B/C/ninguno que ve el admin (priorización de Llano). El bucket NO viaja:
+  // lo calcula el backend a partir de esto y del snapshot de arriba.
+  clase: z.string().nullable().optional(),
   // Peso de una unidad base en gramos, para el total del manifiesto (017). Viaja
   // como `volumen` porque así lo devuelve `/siesa/productos`, pero el dato es
   // peso. `null` = SIESA no lo tiene.
@@ -34,6 +38,16 @@ const crearDespachoSchema = z.object({
   // despacho nace listo para el despachador, como siempre.
   estado: z.enum(["Borrador", "Creado"]).optional(),
   items: z.array(itemAdminSchema).min(1, "Debe incluir al menos un item"),
+  // Priorización de Llano: cuántos productos tenía cada bucket en la lista del admin
+  // al publicar ({ "3": 40 }). Sirve para medir qué buckets revisó. Opcional.
+  // Dato REPORTADO por el cliente (límite de confianza de un panel de admin): se acota
+  // a claves de bucket 1..9 y enteros 0..UNIVERSO_MAX; el servicio ignora los 0.
+  universo: z
+    .record(
+      z.string().regex(/^[1-9]$/, "bucket debe ser 1..9"),
+      z.number().int().nonnegative().max(UNIVERSO_MAX),
+    )
+    .optional(),
 });
 
 

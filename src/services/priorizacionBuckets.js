@@ -28,6 +28,13 @@
 
 export const BUCKET_SIN_CLASIFICAR = 9;
 
+/**
+ * Tope de productos por bucket que acepta el campo `universo` (dato REPORTADO por el
+ * cliente). El catálogo de Llano ronda los 6.400 productos; 100.000 deja holgura sin
+ * dejar pasar un valor absurdo.
+ */
+export const UNIVERSO_MAX = 100_000;
+
 const num = (v) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
