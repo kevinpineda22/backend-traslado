@@ -12,6 +12,7 @@ import catalogoRoutes from "./catalogo.routes.js";
 import portafolioExtraRoutes from "./portafolioExtra.routes.js";
 import priorizacionRoutes from "./priorizacion.routes.js";
 import gruposRoutes from "./grupos.routes.js";
+import itemsRoutes from "./items.routes.js";
 import { verificarEmail } from "../services/email.service.js";
 import { sandboxOn } from "../config/sandbox.js";
 
@@ -35,6 +36,9 @@ router.use("/priorizacion", priorizacionRoutes);
 
 // Grupos de publicación de Llano (publicar por partes): vista agrupada para el despachador.
 router.use("/grupos", gruposRoutes);
+
+// Renglones de la cola de Llano: etiqueta personal Bodega / PV (S5).
+router.use("/items", itemsRoutes);
 
 // Capacidad de góndola medida por SRI. Hoy solo expone el dry-run (lectura y
 // reporte); no hay ruta que escriba en `traslados_capacidad`.

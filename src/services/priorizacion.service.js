@@ -2,6 +2,7 @@ import * as ConfigModel from "../models/Config.model.js";
 import * as RevisionModel from "../models/Revision.model.js";
 import * as GrupoModel from "../models/Grupo.model.js";
 import * as ColaModel from "../models/Cola.model.js";
+import * as UbicacionModel from "../models/Ubicacion.model.js";
 import * as DespachoModel from "../models/Despacho.model.js";
 import { createError } from "../middleware/errorHandler.js";
 import { getFlujoPorDestino } from "../config/flujos.js";
@@ -686,15 +687,32 @@ export async function vistaUsuario(ctx, grupoId, partes, usuario, { filas: filas
   ]);
   const { asignados, pendientes, restantes, grafias } = analizarCola(filas, usuario);
 
-  const mios = await ColaModel.itemsAsignadosA(vivas, grafias);
+  const asignadosAMi = await ColaModel.itemsAsignadosA(vivas, grafias);
   const prioridad = (it) => Number(it.bucket ?? 99);
-  mios.sort(
+  asignadosAMi.sort(
     (a, b) =>
       prioridad(a) - prioridad(b) ||
       (Number(b.consumo_destino) || 0) - (Number(a.consumo_destino) || 0) ||
       String(a.codigo_item).localeCompare(String(b.codigo_item)) ||
       String(a.id).localeCompare(String(b.id)),
   );
+  // Etiqueta personal Bodega / PV (048, spec D6): solo la de ESTE usuario; sin marca = bodega.
+  // Sin renglones no hay consulta; sin la 048 todo cae en bodega (ver Ubicacion.model). Una
+  // marca anterior a `asignado_at` es de una asignación previa y se ignora (S1). Un error
+  // transitorio al leer las marcas NO tumba la vista de la cola: todo en bodega y un aviso.
+  let marcas = new Map();
+  try {
+    marcas = await UbicacionModel.leerDe(
+      asignadosAMi.map((it) => it.id),
+      usuario,
+    );
+  } catch (e) {
+    console.warn(`[ubicacion] no se pudieron leer las etiquetas, se muestra todo en bodega: ${e.message}`);
+  }
+  const mios = asignadosAMi.map((it) => ({
+    ...it,
+    ubicacion: UbicacionModel.marcaVigente(marcas.get(it.id), it),
+  }));
 
   return {
     items: mios,
@@ -706,6 +724,46 @@ export async function vistaUsuario(ctx, grupoId, partes, usuario, { filas: filas
     },
     cola: { restantes },
   };
+}
+
+/**
+ * Etiqueta personal de ubicación (spec D6, migración 048): el usuario marca un renglón como
+ * 'bodega' o 'pv'. Es SOLO del usuario: no cambia `asignado_a`, el cupo ni lo que ven los
+ * demás (R6.3) ni toca el lock de la cola. Solo puede marcar quien tiene el renglón asignado
+ * AHORA (comparación sin mayúsculas ni espacios); al cambiar de dueño la marca vieja deja de
+ * valer porque su snapshot `asignacion_at` ya no coincide con `asignado_at` (ver Ubicacion.model.marcaVigente).
+ *
+ * 400 UBICACION_INVALIDA / USUARIO_VACIO, 404 ITEM_NO_EXISTE, 409 PRIORIZACION_INACTIVA
+ * (bandera apagada o flujo sin la capacidad), 409 ITEM_SIN_GRUPO (parte suelta: la marca
+ * solo existe en la vista agrupada), 409 UBICACION_NO_PROPIA (el renglón no es del usuario), 503 CONFIG_NO_DISPONIBLE, 503 UBICACION_NO_DISPONIBLE (048 sin aplicar).
+ *
+ * @returns {Promise<{item_id: string, usuario: string, ubicacion: 'bodega'|'pv'}>}
+ */
+export async function guardarUbicacion(itemId, { usuario, ubicacion } = {}) {
+  if (!UbicacionModel.UBICACIONES.includes(ubicacion)) {
+    throw errorNegocio(400, "La ubicación debe ser 'bodega' o 'pv'.", "UBICACION_INVALIDA");
+  }
+  const quien = UbicacionModel.normalizarUsuario(nombreDe(usuario));
+  const item = await UbicacionModel.itemConParte(itemId);
+  if (!item) throw errorNegocio(404, "El renglón no existe.", "ITEM_NO_EXISTE");
+  const ctx = await contextoPriorizacion(item.destino, { estricto: true });
+  if (!ctx) {
+    throw errorNegocio(
+      409,
+      "La priorización por usuario no está habilitada para este destino.",
+      "PRIORIZACION_INACTIVA",
+    );
+  }
+  if (!item.grupo_id) {
+    throw errorNegocio(409, "El renglón no pertenece a un traslado agrupado.", "ITEM_SIN_GRUPO");
+  }
+  // Solo quien tiene el renglón asignado ahora puede marcarlo: así una asignación nueva
+  // arranca en Bodega (S1) y nadie escribe marcas sobre renglones ajenos.
+  if (UbicacionModel.normalizarUsuario(item.asignado_a) !== quien) {
+    throw errorNegocio(409, "El renglón no está asignado a este usuario.", "UBICACION_NO_PROPIA");
+  }
+  await UbicacionModel.guardar(itemId, quien, ubicacion, item.asignado_at);
+  return { item_id: itemId, usuario: quien, ubicacion };
 }
 
 /**

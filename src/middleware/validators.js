@@ -83,6 +83,14 @@ const colaSolicitarSchema = z.object({
 
 const colaUsuarioSchema = z.object({ usuario: usuarioColaSchema });
 
+// Etiqueta personal de ubicación (S5, 048). Zod descarta lo que no declara.
+const ubicacionItemSchema = z.object({
+  usuario: usuarioColaSchema,
+  ubicacion: z.enum(["bodega", "pv"], {
+    errorMap: () => ({ message: "ubicacion debe ser 'bodega' o 'pv'" }),
+  }),
+});
+
 const colaForzarCierreSchema = z.object({
   admin: z
     .string({ required_error: "admin es requerido", invalid_type_error: "admin debe ser texto" })
@@ -543,9 +551,20 @@ function parteParam(req, res, next) {
   next();
 }
 
+/** Middleware: `:itemId` de la ruta debe ser un uuid (400 si no). */
+function itemParam(req, res, next) {
+  const r = z.string().uuid().safeParse(req.params?.itemId);
+  if (!r.success) {
+    return res.status(400).json({ ok: false, error: "El id del renglón no es válido" });
+  }
+  next();
+}
+
 export const validators = {
   idParam,
   parteParam,
+  itemParam,
+  ubicacionItem: validate(ubicacionItemSchema),
   crearDespacho: validate(crearDespachoSchema),
   publicarParcial: validate(publicarParcialSchema),
   colaSolicitar: validate(colaSolicitarSchema),
