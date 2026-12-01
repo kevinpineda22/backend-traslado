@@ -449,10 +449,13 @@ BEGIN
     AND NOT EXISTS (SELECT 1 FROM traslados_cierre_fallos WHERE despacho_id IN (p_creado, p_pend)));
 
   -- Un motivo vacío o en blanco no rompe el CHECK (motivo <> ''): se guarda un texto por defecto.
+  -- La llamada va en su propia sentencia: si se leyera la fila en la MISMA sentencia que la
+  -- inserta, la subconsulta usaría la foto previa al INSERT y no la vería (falso negativo).
   p_vacio := pg_temp.mk_parte('p_fal_vacio', pg_temp.mk_grupo('FALV'));
+  r := traslados_registrar_fallo_cierre(p_vacio, '   ', NULL);
   PERFORM pg_temp.chk('S1b motivo vacío o en blanco se guarda con un texto por defecto (no rompe el CHECK)',
-    traslados_registrar_fallo_cierre(p_vacio, '   ', NULL) IS TRUE
-    AND (SELECT motivo FROM traslados_cierre_fallos WHERE despacho_id = p_vacio) <> '');
+    r IS TRUE
+    AND (SELECT motivo FROM traslados_cierre_fallos WHERE despacho_id = p_vacio) = 'El cierre de la parte falló.');
 
   -- CHECKs de la tabla (insert directo; err() no aborta la transacción).
   p_chk := pg_temp.mk_parte('p_fal_chk', pg_temp.mk_grupo('FALK'));
