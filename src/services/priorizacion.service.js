@@ -688,7 +688,7 @@ const vivasDe = (partes) =>
  *  - restantes: unidades libres en la cola
  *  - grafias: las escrituras exactas de su nombre en `asignado_a`
  */
-function analizarCola(filas, usuario) {
+export function analizarCola(filas, usuario) {
   const yo = normalizar(usuario);
   const unidades = new Map();
   const grafias = new Set();
@@ -739,32 +739,42 @@ export async function solicitarCola(grupoId, { usuario, extra = false } = {}) {
     throw errorNegocio(409, "El grupo ya está cerrado.", "GRUPO_CERRADO");
   }
 
-  // "+40" ACOTADO: solo se concede cuando el usuario ya no tiene productos pendientes. Así un
-  // doble toque o un reintento por red no suma cupo dos veces (el cupo se acumula en la base).
+  // "+40" ACOTADO. La AUTORIDAD es SQL (`traslados_reclamar_extra`, 049), que repite estas
+  // mismas guardas bajo el lock del grupo; este pre-check de JS es solo una VÍA RÁPIDA para
+  // responder sin tocar el lock (y para el camino anterior si la 049 no está aplicada).
+  // Solo aplica con sesión ACTIVA: sin ella (nueva, liberada o terminada) manda la 047 (G1.5):
+  // sesión nueva con el cupo inicial, o SESION_TERMINADA para quien ya cerró su lista.
   if (extra === true) {
-    const vivas = vivasDe(await GrupoModel.partesDe([grupoId]));
-    const filas = await ColaModel.leerFilasVivas(vivas.map((d) => d.id));
-    const { pendientes, restantes } = analizarCola(filas, nombre);
-    if (pendientes > 0) {
-      throw errorNegocio(
-        409,
-        "Todavía tenés productos sin registrar en tu lista: terminalos antes de pedir más.",
-        "CUPO_DISPONIBLE",
-      );
-    }
-    // Nada libre en la cola: sumar cupo no daría nada y se acumularía sin sentido en la base.
-    if (restantes === 0) {
-      throw errorNegocio(409, "No quedan productos en la cola.", "COLA_VACIA");
+    const sesion = await ColaModel.sesionDe(grupoId, nombre);
+    if (sesion?.estado === "activa") {
+      const vivas = vivasDe(await GrupoModel.partesDe([grupoId]));
+      const filas = await ColaModel.leerFilasVivas(vivas.map((d) => d.id));
+      const { pendientes, restantes } = analizarCola(filas, nombre);
+      if (pendientes > 0) {
+        throw errorNegocio(
+          409,
+          "Todavía tenés productos sin registrar en tu lista: terminalos antes de pedir más.",
+          "CUPO_DISPONIBLE",
+        );
+      }
+      // Nada libre en la cola: sumar cupo no daría nada y se acumularía sin sentido en la base.
+      if (restantes === 0) {
+        throw errorNegocio(409, "No quedan productos en la cola.", "COLA_VACIA");
+      }
     }
   }
 
-  const r = await ColaModel.reclamar({
+  const pedido = {
     grupoId,
     usuario: nombre,
     cupoInicial: ctx.config.cupoInicial,
     cupoExtra: ctx.config.cupoExtra,
-    extra: extra === true,
-  });
+  };
+  // "+40": la autoridad es la función `traslados_reclamar_extra` (049), que re-verifica DENTRO
+  // del lock del grupo lo que arriba se miró sin lock. Sin la 049 (`null`; el modelo ya avisó
+  // que la ventana de carrera sigue abierta) se usa el camino anterior.
+  let r = extra === true ? await ColaModel.reclamarExtra(pedido) : null;
+  if (r === null) r = await ColaModel.reclamar({ ...pedido, extra: extra === true });
 
   // Se inician las partes tocadas AHORA y también cualquier parte Creado donde el usuario ya
   // tenga renglones (un inicio que falló antes se cura en la siguiente solicitud).

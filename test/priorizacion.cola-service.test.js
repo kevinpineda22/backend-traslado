@@ -24,6 +24,7 @@ let configFalla;
 let Priorizacion;
 let GruposService;
 let DespachoModel;
+let Cola;
 
 function mockModulo(ruta, exportaciones) {
   const mayor = Number(process.versions.node.split(".")[0]);
@@ -48,6 +49,7 @@ before(async () => {
   Priorizacion = await import("../src/services/priorizacion.service.js");
   GruposService = await import("../src/services/grupos.service.js");
   DespachoModel = await import("../src/models/Despacho.model.js");
+  Cola = await import("../src/models/Cola.model.js");
 });
 
 const items = () => bd.tablas.traslados_items;
@@ -500,6 +502,9 @@ test("+40 con todo contado (0 pendientes) pasa extra a la función", async () =>
 test("S1: +40 con la cola vacia -> 409 COLA_VACIA y sin llamar a la funcion", async () => {
   // Ana lo tiene todo contado y no queda nada libre.
   items().push(fila(P1, "A1", { asignado_a: "ana@x.com", cantidad_despachador: 2 }));
+  bd.tablas.traslados_grupo_sesiones.push({
+    id: "s1", grupo_id: GRUPO, usuario: "ana@x.com", estado: "activa", abierta_at: "2026-11-30T08:00:00Z",
+  });
   bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
   await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }), 409, "COLA_VACIA");
   assert.equal(rpcs("traslados_reclamar").length, 0);
@@ -532,4 +537,133 @@ test("S4: GET del grupo con ?usuario= y config ilegible -> 503 CONFIG_NO_DISPONI
   configFalla = true;
   await rechaza(GruposService.obtenerGrupo(GRUPO, { usuario: "ana" }), 503, "CONFIG_NO_DISPONIBLE");
   await rechaza(GruposService.obtenerGrupo(GRUPO), 404);
+});
+
+/* ── 049 (S1a): +40 atómico por traslados_reclamar_extra ─────────────────── */
+
+function sembrarTodoContadoConCola() {
+  sembrarVista();
+  for (const it of items()) if (String(it.asignado_a).toLowerCase() === "ana@x.com") it.cantidad_despachador = 3;
+}
+
+test("+40 usa traslados_reclamar_extra (sin p_extra) y NO llama a traslados_reclamar", async () => {
+  sembrarTodoContadoConCola();
+  bd.rpcs.traslados_reclamar_extra = async () => ({ data: respuestaReclamar(), error: null });
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: " ana@x.com ", extra: true });
+  assert.equal(rpcs("traslados_reclamar_extra").length, 1);
+  assert.equal(rpcs("traslados_reclamar").length, 0);
+  assert.deepEqual(rpcs("traslados_reclamar_extra")[0].args, {
+    p_grupo: GRUPO,
+    p_usuario: "ana@x.com",
+    p_cupo_inicial: 100,
+    p_cupo_extra: 30,
+  });
+  assert.equal(r.cola_restante, 7);
+  assert.deepEqual(r.partes_sin_iniciar, []);
+});
+
+test("+40 con pendientes: el pre-check de JS corta ANTES de la función (sin RPC)", async () => {
+  sembrarVista();
+  bd.rpcs.traslados_reclamar_extra = async () => ({ data: respuestaReclamar(), error: null });
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }), 409, "CUPO_DISPONIBLE");
+  assert.equal(rpcs("traslados_reclamar_extra").length, 0);
+});
+
+test("+40 con la función ausente (049 sin aplicar): cae a reclamar({extra:true}) y avisa que la ventana sigue abierta", async () => {
+  sembrarTodoContadoConCola();
+  Cola.reiniciarAvisosSoloPruebas();
+  const avisos = [];
+  mock.method(console, "warn", (...a) => avisos.push(a.join(" ")));
+  try {
+    bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+    const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true });
+    assert.equal(rpcs("traslados_reclamar_extra").length, 1);
+    assert.equal(rpcs("traslados_reclamar").length, 1);
+    assert.equal(rpcs("traslados_reclamar")[0].args.p_extra, true);
+    assert.equal(r.nuevas_unidades, 2);
+    const aviso = avisos.find((a) => a.includes("traslados_reclamar_extra"));
+    assert.ok(aviso, "avisa nombrando la función");
+    assert.match(aviso, /ventana de carrera/i);
+  } finally {
+    mock.restoreAll();
+  }
+});
+
+test("+40: los 409 de negocio de la función propagan tal cual (sin fallback)", async () => {
+  sembrarTodoContadoConCola();
+  for (const [token, codigo] of [
+    ["TRASLADOS_CUPO_DISPONIBLE", "CUPO_DISPONIBLE"],
+    ["TRASLADOS_COLA_VACIA", "COLA_VACIA"],
+  ]) {
+    bd.rpcs.traslados_reclamar_extra = async () => ({ data: null, error: { code: "P0001", message: token } });
+    bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+    await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }), 409, codigo);
+  }
+  assert.equal(rpcs("traslados_reclamar").length, 0);
+});
+
+test("+40: la cola se vacía entre el pre-check y la concesión -> 409 COLA_VACIA (el front muestra su propio texto por el código)", async () => {
+  sembrarTodoContadoConCola();
+  bd.rpcs.traslados_reclamar_extra = async () => ({ data: null, error: { code: "P0001", message: "TRASLADOS_COLA_VACIA" } });
+  await assert.rejects(Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }), (e) => {
+    assert.equal(e.statusCode, 409);
+    assert.equal(e.codigo, "COLA_VACIA");
+    // El texto del backend es el mismo que el pre-check de JS; el front traduce por `codigo`
+    // a "No quedan renglones en la cola por ahora." (colaPriorizacion.js, G1.7).
+    assert.equal(e.message, "No quedan productos en la cola.");
+    return true;
+  });
+});
+
+
+test("sin extra: usa traslados_reclamar como siempre (cero llamadas a la función nueva)", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(rpcs("traslados_reclamar_extra").length, 0);
+  assert.equal(rpcs("traslados_reclamar").length, 1);
+});
+
+test("bandera apagada y Machado con extra: ninguna llamada ni lectura de la cola (GX.2)", async () => {
+  configPriorizacion = { ...configPriorizacion, activa: false };
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana", extra: true }), 409, "PRIORIZACION_INACTIVA");
+  configPriorizacion = { ...configPriorizacion, activa: true };
+  await rechaza(Priorizacion.solicitarCola(GRUPO_MACHADO, { usuario: "ana", extra: true }), 409, "PRIORIZACION_INACTIVA");
+  assert.equal(bd.log.filter((l) => l.rpc).length, 0);
+  assert.equal(bd.log.filter((l) => l.tabla === "traslados_items").length, 0);
+});
+
+/* ── F2 (G1.5): sin sesión activa el +40 no pasa por las guardas de JS ────── */
+
+test("F2: +40 SIN sesión activa salta el pre-check (aunque haya pendientes) y manda la función SQL", async () => {
+  sembrarVista(); // Ana tiene pendientes...
+  bd.tablas.traslados_grupo_sesiones.length = 0; // ...pero no hay sesión activa suya
+  bd.rpcs.traslados_reclamar_extra = async () => ({ data: respuestaReclamar(), error: null });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true });
+  assert.equal(rpcs("traslados_reclamar_extra").length, 1);
+});
+
+test("F2: +40 de quien ya terminó su lista llega a SQL y recibe SESION_TERMINADA (no CUPO_DISPONIBLE)", async () => {
+  sembrarVista();
+  bd.tablas.traslados_grupo_sesiones.length = 0;
+  bd.tablas.traslados_grupo_sesiones.push({
+    id: "s-term", grupo_id: GRUPO, usuario: "Ana@x.com", estado: "terminada", abierta_at: "2026-11-30T08:00:00Z",
+  });
+  bd.rpcs.traslados_reclamar_extra = async () => ({
+    data: null,
+    error: { code: "P0001", message: "TRASLADOS_SESION_TERMINADA" },
+  });
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }), 409, "SESION_TERMINADA");
+  assert.equal(rpcs("traslados_reclamar_extra").length, 1);
+});
+
+test("F2: +40 sin sesión y sin función (049 ausente) cae a reclamar y también deja decidir a la 047", async () => {
+  sembrarVista();
+  bd.tablas.traslados_grupo_sesiones.length = 0;
+  bd.rpcs.traslados_reclamar = async () => ({
+    data: null,
+    error: { code: "P0001", message: "TRASLADOS_SESION_TERMINADA" },
+  });
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }), 409, "SESION_TERMINADA");
+  assert.equal(rpcs("traslados_reclamar")[0].args.p_extra, true);
 });

@@ -38,14 +38,47 @@ export const ERRORES_COLA = {
     "La parte ya no admite continuación (no está en Creado ni En_recoleccion).",
     "PARTE_NO_CONTINUABLE",
   ],
+  // 049 (+40 atómico): el SQL es la autoridad; los mensajes los reutiliza el front.
+  TRASLADOS_CUPO_DISPONIBLE: [
+    409,
+    "Todavía tenés productos sin registrar en tu lista: terminalos antes de pedir más.",
+    "CUPO_DISPONIBLE",
+  ],
+  TRASLADOS_COLA_VACIA: [409, "No quedan productos en la cola.", "COLA_VACIA"],
 };
+
+// 55P03 = lock_not_available: una función con `lock_timeout` esperó de más el lock del grupo
+// o de una fila. No se reintenta (seguiría ocupada) ni es un fallo de negocio.
+const CODIGO_LOCK_TIMEOUT = "55P03";
+const TTL_AVISO_MS = 10 * 60 * 1000;
+const avisados = new Map();
 
 const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** ¿El error de PostgREST/PG dice que la función `nombre` no existe (047 sin aplicar)? */
+/**
+ * ¿El error de PostgREST/PG dice que la función `nombre` no existe (migración sin aplicar)?
+ * Nombre EXACTO (``, y `_` es carácter de palabra): `traslados_reclamar` no coincide con
+ * `traslados_reclamar_extra` ni al revés. Un error de TABLA (42P01 / PGRST205) NO es ausencia.
+ */
 function funcionAusente(error, nombre) {
   const codigo = error.code === "PGRST202" || error.code === "42883";
-  return codigo && String(error.message || "").includes(nombre);
+  return codigo && new RegExp(`\\b${nombre}\\b`).test(String(error.message || ""));
+}
+
+/** SOLO PARA PRUEBAS (no lo usa código de producción): olvida los avisos ya emitidos. */
+export function reiniciarAvisosSoloPruebas() {
+  avisados.clear();
+}
+
+/** Un aviso por función y por ventana de 10 minutos (no inunda el log en cada pedido). */
+function avisarAusenteUnaVez(nombre, error, migracion) {
+  const ahora = Date.now();
+  const ultimo = avisados.get(nombre);
+  if (ultimo !== undefined && ahora - ultimo < TTL_AVISO_MS) return;
+  avisados.set(nombre, ahora);
+  console.warn(
+    `[cola] ${nombre} no existe (¿falta aplicar sql/${migracion}?): se usa el camino anterior y la ventana de carrera sigue abierta. PostgREST: ${error.message}`,
+  );
 }
 
 function traducirError(nombre, error) {
@@ -60,6 +93,11 @@ function traducirError(nombre, error) {
     e.codigo = codigo;
     return e;
   }
+  if (error.code === CODIGO_LOCK_TIMEOUT) {
+    const e = createError(503, "La cola está ocupada en este momento. Reintentá en unos segundos.");
+    e.codigo = "COLA_OCUPADA";
+    return e;
+  }
   if (funcionAusente(error, nombre)) {
     const e = createError(
       503,
@@ -72,10 +110,26 @@ function traducirError(nombre, error) {
   return new Error(`Error en ${nombre}: ${mensaje}`);
 }
 
-async function llamarRpc(nombre, args) {
+/**
+ * Llama a la función PG `nombre`.
+ * `opcional`: si la función no existe (migración sin aplicar) avisa UNA vez (TTL 10 min) y
+ * devuelve `null` para que el llamador use su camino anterior. Cualquier otro error propaga.
+ * `migracion`: número de la migración que crea la función (para el aviso, ej. "049").
+ * `validar`: si se pasa, un resultado que no la cumple LANZA (nunca se confunde con ausencia).
+ */
+async function llamarRpc(nombre, args, { opcional = false, validar = null, migracion = null } = {}) {
   for (let intento = 0; ; intento += 1) {
     const { data, error } = await supabase.rpc(nombre, args);
-    if (!error) return data;
+    if (!error) {
+      if (validar && !validar(data)) {
+        throw new Error(`Error en ${nombre}: respuesta con formato inesperado`);
+      }
+      return data;
+    }
+    if (opcional && funcionAusente(error, nombre)) {
+      avisarAusenteUnaVez(nombre, error, migracion);
+      return null;
+    }
     if (intento === 0 && CODIGOS_REINTENTABLES.has(error.code)) {
       console.warn(`[cola] ${nombre}: ${error.code}, se reintenta una vez`);
       await esperar(ESPERA_REINTENTO_MS);
@@ -98,6 +152,24 @@ export function reclamar({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40, 
     p_cupo_extra: cupoExtra,
     p_extra: extra === true,
   });
+}
+
+/**
+ * "+40" atómico (049): re-verifica DENTRO del lock del grupo que no queden pendientes y que
+ * haya cola, y recién ahí concede el cupo extra. Misma forma de respuesta que `reclamar`.
+ * Devuelve `null` si la 049 no está aplicada (el llamador cae a `reclamar({extra: true})`).
+ * Errores: 409 CUPO_DISPONIBLE, 409 COLA_VACIA, 503 COLA_OCUPADA.
+ */
+export function reclamarExtra({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40 }) {
+  return llamarRpc(
+    "traslados_reclamar_extra",
+    { p_grupo: grupoId, p_usuario: usuario, p_cupo_inicial: cupoInicial, p_cupo_extra: cupoExtra },
+    {
+      opcional: true,
+      migracion: "049",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && d.sesion != null,
+    },
+  );
 }
 
 /**

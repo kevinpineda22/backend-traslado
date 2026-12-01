@@ -2189,7 +2189,8 @@ function funcionNoExiste(error, nombre) {
   // Se exige que el mensaje nombre la función: un 42883 que viene de OTRA función invocada
   // dentro de la transacción es un bug real y no debe esconderse bajo el camino JS.
   const codigo = error.code === "PGRST202" || error.code === "42883";
-  return codigo && String(error.message || "").includes(nombre);
+  // Nombre EXACTO (`_` es carácter de palabra): `foo` no coincide con `foo_v2`.
+  return codigo && new RegExp(`\\b${nombre}\\b`).test(String(error.message || ""));
 }
 
 /** Errores de negocio que levanta `traslados_publicar_parcial` (RAISE EXCEPTION, 047). */

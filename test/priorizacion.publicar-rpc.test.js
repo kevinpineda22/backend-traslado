@@ -201,3 +201,12 @@ test("rpc sin error pero sin `despacho` (data null o incompleto) lanza un 500, n
   }
   assert.equal(opsEscritura().length, 0);
 });
+
+test("NO hay fallback si el error nombra una función que solo CONTIENE el nombre (nombre exacto)", async () => {
+  bd.rpcs.traslados_publicar_parcial = async () => ({
+    data: null,
+    error: { code: "42883", message: "function traslados_publicar_parcial_v2(uuid) does not exist" },
+  });
+  await assert.rejects(DespachoModel.publicarParcial(cab(), [itemId(1)], GRUPO), /traslados_publicar_parcial_v2/);
+  assert.equal(opsEscritura().length, 0, "no se intentó el camino JS");
+});

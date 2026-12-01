@@ -262,3 +262,150 @@ test("S2: leerFilasVivas pide un orden estable por id (la paginacion lo necesita
   const lectura = bd.log.find((l) => l.tabla === "traslados_items" && l.op === "select");
   assert.deepEqual(lectura.orden, [["id", { ascending: true }]]);
 });
+
+/* ── 049 (S1a): reclamarExtra, RPC opcional y mapa de errores ────────────── */
+
+const RESPUESTA_EXTRA = {
+  sesion: { id: "s1", usuario: "ana", estado: "activa", cupo: 160 },
+  cupo: 160,
+  en_uso: 120,
+  nuevas_unidades: 40,
+  nuevos_renglones: 40,
+  partes_tocadas: ["p1"],
+  cola_restante: 5,
+};
+
+const AUSENTE = (nombre) => ({
+  code: "PGRST202",
+  message: `Could not find the function public.${nombre}(p_cupo_extra, p_cupo_inicial, p_grupo, p_usuario) in the schema cache`,
+});
+
+function espiarWarn() {
+  const avisos = [];
+  mock.method(console, "warn", (...a) => avisos.push(a.join(" ")));
+  return avisos;
+}
+
+test("reclamarExtra: parámetros del contrato (SIN p_extra) y devuelve el jsonb tal cual", async () => {
+  bd.rpcs.traslados_reclamar_extra = async () => ({ data: RESPUESTA_EXTRA, error: null });
+  const r = await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana", cupoInicial: 100, cupoExtra: 30 });
+  assert.deepEqual(r, RESPUESTA_EXTRA);
+  assert.deepEqual(llamadas("traslados_reclamar_extra")[0].args, {
+    p_grupo: GRUPO,
+    p_usuario: "ana",
+    p_cupo_inicial: 100,
+    p_cupo_extra: 30,
+  });
+});
+
+test("reclamarExtra: función ausente -> null y UN aviso con el mensaje original de PostgREST", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const avisos = espiarWarn();
+  try {
+    const original = AUSENTE("traslados_reclamar_extra");
+    bd.rpcs.traslados_reclamar_extra = async () => ({ data: null, error: original });
+    assert.equal(await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" }), null);
+    assert.equal(await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" }), null);
+    const propios = avisos.filter((a) => a.includes("traslados_reclamar_extra"));
+    assert.equal(propios.length, 1, "warn-once dentro del TTL");
+    assert.ok(propios[0].includes(original.message), "incluye el mensaje original");
+    assert.match(propios[0], /ventana de carrera/i);
+    assert.match(propios[0], /sql\/049/, "la pista de migración viene del llamador (049)");
+  } finally {
+    mock.restoreAll();
+  }
+});
+
+test("el aviso de función ausente se repite pasados 10 minutos (TTL)", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const avisos = espiarWarn();
+  mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  try {
+    bd.rpcs.traslados_reclamar_extra = async () => ({ data: null, error: AUSENTE("traslados_reclamar_extra") });
+    await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" });
+    mock.timers.tick(9 * 60 * 1000);
+    await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" });
+    assert.equal(avisos.filter((a) => a.includes("traslados_reclamar_extra")).length, 1);
+    mock.timers.tick(61 * 1000);
+    await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" });
+    assert.equal(avisos.filter((a) => a.includes("traslados_reclamar_extra")).length, 2);
+  } finally {
+    mock.timers.reset();
+    mock.restoreAll();
+  }
+});
+
+test("reclamarExtra: datos mal formados -> lanza (NUNCA cae al camino anterior)", async () => {
+  for (const data of [null, undefined, "ok", 7, [], { sesion: null }]) {
+    bd.rpcs.traslados_reclamar_extra = async () => ({ data, error: null });
+    await assert.rejects(Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" }), /traslados_reclamar_extra/);
+  }
+});
+
+test("funcionAusente por nombre EXACTO: el error de traslados_reclamar_extra no es 'ausente' para traslados_reclamar", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({ data: null, error: AUSENTE("traslados_reclamar_extra") });
+  await assert.rejects(Cola.reclamar({ grupoId: GRUPO, usuario: "ana" }), (e) => {
+    assert.notEqual(e.codigo, "COLA_NO_DISPONIBLE");
+    return true;
+  });
+});
+
+test("funcionAusente por nombre EXACTO: el error de traslados_reclamar no es 'ausente' para traslados_reclamar_extra", async () => {
+  bd.rpcs.traslados_reclamar_extra = async () => ({ data: null, error: AUSENTE("traslados_reclamar") });
+  await assert.rejects(Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" }), (e) => {
+    assert.equal(e.codigo, undefined, "no es COLA_NO_DISPONIBLE ni un 409 de negocio");
+    assert.match(e.message, /^Error en traslados_reclamar_extra: /, "error genérico, no ausencia");
+    return true;
+  });
+  assert.equal(llamadas("traslados_reclamar_extra").length, 1, "no se reintenta ni cae a otro camino");
+});
+
+for (const code of ["42P01", "PGRST205"]) {
+  test(`un error de TABLA (${code}) no es función ausente: propaga`, async () => {
+    bd.rpcs.traslados_reclamar_extra = async () => ({
+      data: null,
+      error: { code, message: 'relation "public.traslados_x" does not exist traslados_reclamar_extra' },
+    });
+    await assert.rejects(Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" }));
+  });
+}
+
+test("reclamarExtra: 40P01 se reintenta UNA vez", async () => {
+  let n = 0;
+  bd.rpcs.traslados_reclamar_extra = async () => {
+    n += 1;
+    return n === 1 ? { data: null, error: { code: "40P01", message: "deadlock" } } : { data: RESPUESTA_EXTRA, error: null };
+  };
+  assert.deepEqual(await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" }), RESPUESTA_EXTRA);
+  assert.equal(n, 2);
+});
+
+test("55P03 (lock_timeout) -> 503 COLA_OCUPADA y NO se reintenta", async () => {
+  bd.rpcs.traslados_reclamar_extra = async () => ({
+    data: null,
+    error: { code: "55P03", message: "canceling statement due to lock timeout" },
+  });
+  await assert.rejects(Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" }), (e) => {
+    assert.equal(e.statusCode, 503);
+    assert.equal(e.codigo, "COLA_OCUPADA");
+    assert.equal(e.message, "La cola está ocupada en este momento. Reintentá en unos segundos.");
+    return true;
+  });
+  assert.equal(llamadas("traslados_reclamar_extra").length, 1);
+});
+
+for (const [excepcion, codigo] of [
+  ["TRASLADOS_CUPO_DISPONIBLE", "CUPO_DISPONIBLE"],
+  ["TRASLADOS_COLA_VACIA", "COLA_VACIA"],
+]) {
+  test(`${excepcion} -> HTTP 409 ${codigo}`, async () => {
+    bd.rpcs.traslados_reclamar_extra = async () => ({ data: null, error: { code: "P0001", message: excepcion } });
+    await assert.rejects(Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana" }), (e) => {
+      assert.equal(e.statusCode, 409);
+      assert.equal(e.codigo, codigo);
+      assert.equal(e.expose, true);
+      return true;
+    });
+    assert.equal(llamadas("traslados_reclamar_extra").length, 1);
+  });
+}
