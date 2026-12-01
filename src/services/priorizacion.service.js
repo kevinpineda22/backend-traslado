@@ -1,5 +1,6 @@
 import * as ConfigModel from "../models/Config.model.js";
 import * as RevisionModel from "../models/Revision.model.js";
+import * as RiesgoModel from "../models/Riesgo.model.js";
 import * as GrupoModel from "../models/Grupo.model.js";
 import * as ColaModel from "../models/Cola.model.js";
 import * as UbicacionModel from "../models/Ubicacion.model.js";
@@ -8,6 +9,7 @@ import { createError } from "../middleware/errorHandler.js";
 import { getFlujoPorDestino } from "../config/flujos.js";
 import { calcularBucket, UNIVERSO_MAX } from "./priorizacionBuckets.js";
 import * as Resolucion from "./priorizacionResolucion.js";
+import { enParalelo } from "./enParalelo.js";
 
 // Namespace (`import * as`) y no imports con nombre de Config.model: los tests mockean
 // ese módulo con una lista fija de exports, y un import con nombre que el mock no trae
@@ -33,9 +35,12 @@ const BUCKETS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
  * Con `estricto` un error de lectura de la config LANZA 503 CONFIG_NO_DISPONIBLE en vez de
  * devolver null (lo usan la cola y el candado de asignación, que no pueden fallar abiertos).
  *
- * @returns {Promise<{flujo: object, config: object, cadencias: {A:number,B:number,C:number}}|null>}
+ * Con `sinCadencias` no lee la config de reposición (devuelve `cadencias: null`): para quien
+ * solo necesita la config de priorización (el aviso de capacidad) y ahorra esa consulta.
+ *
+ * @returns {Promise<{flujo: object, config: object, cadencias: {A:number,B:number,C:number}|null}|null>}
  */
-export async function contextoPriorizacion(destino, { estricto = false } = {}) {
+export async function contextoPriorizacion(destino, { estricto = false, sinCadencias = false } = {}) {
   const flujo = getFlujoPorDestino(String(destino ?? "").trim());
   if (flujo?.priorizacion !== true) return null;
   // FAIL-SAFE: esta función corre en el camino de publicar de Llano, que hoy funciona
@@ -44,6 +49,7 @@ export async function contextoPriorizacion(destino, { estricto = false } = {}) {
   try {
     const config = await ConfigModel.obtenerPriorizacion();
     if (config?.activa !== true) return null;
+    if (sinCadencias) return { flujo, config, cadencias: null };
     const reposicion = await ConfigModel.obtener();
     const cadencias = reposicion[flujo.id] || reposicion.llano;
     return { flujo, config, cadencias };
@@ -207,6 +213,150 @@ export async function obtenerRevision(destino, { ahora = new Date() } = {}) {
       : null;
     return { bucket, ultimaRevision, referencia, diasSinRevision };
   });
+}
+
+/* =============================================================================
+   Aviso de capacidad (spec D7, S6): productos que llegan seguido al destino sin stock.
+
+   Sin migración: lee la foto que la 045 estampa en cada renglón al publicar (`stock_destino`,
+   `stock_seguridad`) y el grupo de la 046. Una REQUISICIÓN es la unidad de conteo:
+     - con grupo: el grupo (todas sus partes y publicaciones cuentan una vez);
+     - sin grupo (división legacy): el despacho raíz, subiendo por `parte_de`;
+     - un despacho suelto: él mismo.
+   Un producto ausente de una requisición cuenta como "sin riesgo" (R7.2).
+   ============================================================================= */
+
+/**
+ * Fecha con la que se ordena una requisición: la de su primera publicación. Un despacho sin
+ * fecha válida se ordena como el más viejo (0).
+ */
+const fechaDe = (d) => Date.parse(d.publicado_at ?? d.created_at) || 0;
+
+/**
+ * ¿El renglón estaba en riesgo cuando se publicó? Sin foto de inventario no se puede saber.
+ * Historia anterior a la activación (sin `stock_seguridad`): solo se evalúa inventario <= 0.
+ */
+function enRiesgo(it) {
+  if (it.stock_destino == null) return false;
+  const inv = Number(it.stock_destino);
+  if (!Number.isFinite(inv)) return false;
+  if (inv <= 0) return true;
+  if (it.stock_seguridad == null) return false;
+  return inv <= Number(it.stock_seguridad);
+}
+
+// Tope de la ventana que se evalúa, sea cual sea la config: acota la lectura de renglones.
+const VENTANA_MAXIMA = 20;
+// Niveles de `parte_de` que se suben a buscar la raíz. Una cadena real tiene 2 o 3; es solo
+// una guarda contra ciclos y datos corruptos.
+const NIVELES_RAIZ = 5;
+// Lotes de renglones leídos a la vez (lectura informativa: paralelismo modesto).
+const PARALELO_ITEMS = 4;
+
+/**
+ * Clave de requisición de cada despacho. Primero se resuelve la RAÍZ de su cadena `parte_de`
+ * (los padres que no vinieron en la lectura reciente se piden aparte, una vuelta por nivel) y
+ * luego se pone la clave: el grupo de la raíz si lo tiene, si no el propio grupo del despacho,
+ * si no la raíz misma. Así una cadena mixta (hija sin grupo, padre con grupo) cuenta una vez.
+ * @returns {Promise<Map<string, string>>} despacho_id → clave
+ */
+async function clavesDeRequisicion(despachos) {
+  const porId = new Map(despachos.map((d) => [d.id, d]));
+  const faltantes = (lista) => [
+    ...new Set(lista.filter((d) => d.parte_de && !porId.has(d.parte_de)).map((d) => d.parte_de)),
+  ];
+  let faltan = faltantes(despachos);
+  for (let nivel = 0; faltan.length && nivel < NIVELES_RAIZ; nivel++) {
+    const traidos = await RiesgoModel.despachosPorId(faltan);
+    for (const t of traidos) porId.set(t.id, t);
+    faltan = faltantes(traidos);
+  }
+  // Raíz: el último eslabón conocido. Si su padre no se pudo resolver (tope o dato faltante),
+  // el id de ese padre hace de raíz (sin grupo conocido).
+  const raiz = (d) => {
+    const visto = new Set();
+    let actual = d;
+    while (actual.parte_de && porId.has(actual.parte_de) && !visto.has(actual.id)) {
+      visto.add(actual.id);
+      actual = porId.get(actual.parte_de);
+    }
+    return actual.parte_de && !porId.has(actual.parte_de)
+      ? { id: actual.parte_de, grupo_id: null }
+      : actual;
+  };
+  const claves = new Map();
+  for (const d of despachos) {
+    const r = raiz(d);
+    const grupo = r.grupo_id || d.grupo_id;
+    claves.set(d.id, grupo ? `g:${grupo}` : `d:${r.id}`);
+  }
+  return claves;
+}
+
+/**
+ * Productos en riesgo de capacidad de un destino: los que estuvieron en inventario 0 o
+ * <= stock de seguridad en `riesgo.veces` de las últimas `riesgo.ventana` requisiciones
+ * (la ventana efectiva nunca pasa de `VENTANA_MAXIMA`).
+ *
+ * `ventana` en la respuesta es cuántas requisiciones se evaluaron (menos que la ventana de la
+ * config si todavía no hay tantas, S4). Solo se informan los productos marcados.
+ *
+ * Un código con varias UM (varios renglones por requisición) está en riesgo en esa requisición
+ * si CUALQUIERA de sus renglones lo está; la requisición cuenta una sola vez.
+ *
+ * Con la bandera apagada, en Machado o con la config ilegible devuelve {} sin leer nada de
+ * despachos (la lectura es informativa y no debe tumbar la pantalla de generación).
+ *
+ * @returns {Promise<Record<string, {veces:number, ventana:number}>>}
+ */
+export async function obtenerRiesgoCapacidad(destino) {
+  const ctx = await contextoPriorizacion(destino, { sinCadencias: true });
+  if (!ctx) return {};
+  const ventana = Math.min(ctx.config.riesgo.ventana, VENTANA_MAXIMA);
+  // `veces` nunca puede superar la ventana efectiva: si no, ningún producto llegaría a marcarse.
+  const veces = Math.min(ctx.config.riesgo.veces, ventana);
+  const dest = String(destino).trim();
+
+  const despachos = await RiesgoModel.despachosRecientes(dest);
+  if (!despachos.length) return {};
+
+  const claves = await clavesDeRequisicion(despachos);
+  const requisiciones = new Map(); // clave → { fecha, ids[] }
+  for (const d of despachos) {
+    const k = claves.get(d.id);
+    const r = requisiciones.get(k) ?? { fecha: Infinity, ids: [] };
+    r.fecha = Math.min(r.fecha, fechaDe(d));
+    r.ids.push(d.id);
+    requisiciones.set(k, r);
+  }
+  const ultimas = [...requisiciones.values()].sort((a, b) => b.fecha - a.fecha).slice(0, ventana);
+
+  const claveDeDespacho = new Map();
+  ultimas.forEach((r, i) => r.ids.forEach((id) => claveDeDespacho.set(id, i)));
+  const todos = [...claveDeDespacho.keys()];
+  const lotes = [];
+  for (let i = 0; i < todos.length; i += RiesgoModel.LOTE_IDS) {
+    lotes.push(todos.slice(i, i + RiesgoModel.LOTE_IDS));
+  }
+  const items = [];
+  await enParalelo(lotes, async (lote) => items.push(...(await RiesgoModel.itemsDe(lote))), PARALELO_ITEMS);
+
+  // codigo → requisiciones (índices) donde estuvo en riesgo. Un Set: partes y UM cuentan una vez.
+  const enRiesgoPor = new Map();
+  for (const it of items) {
+    if (!enRiesgo(it)) continue;
+    const i = claveDeDespacho.get(it.despacho_id);
+    if (i === undefined) continue;
+    const codigo = String(it.codigo_item);
+    if (!enRiesgoPor.has(codigo)) enRiesgoPor.set(codigo, new Set());
+    enRiesgoPor.get(codigo).add(i);
+  }
+
+  const out = {};
+  for (const [codigo, set] of enRiesgoPor) {
+    if (set.size >= veces) out[codigo] = { veces: set.size, ventana: ultimas.length };
+  }
+  return out;
 }
 
 /* =============================================================================

@@ -142,7 +142,8 @@ class Consulta {
     (this.ordenes ||= []).push([col, opts]);
     return this;
   }
-  limit() {
+  limit(n) {
+    this.tope = n;
     return this;
   }
   /** Como PostgREST: `range(a, b)` devuelve las filas a..b (inclusive) del resultado. */
@@ -166,6 +167,25 @@ class Consulta {
   filasDeTabla() {
     if (!this.bd.tablas[this.tabla]) this.bd.tablas[this.tabla] = [];
     return this.bd.tablas[this.tabla];
+  }
+
+  /** Orden de PostgREST: varias columnas en cascada; nulls al final en asc y al inicio en desc salvo `nullsFirst`. */
+  comparar(a, b) {
+    for (const [col, opts] of this.ordenes) {
+      // El orden de una tabla embebida no ordena las filas padre (PostgREST lo aplica adentro).
+      if (opts?.referencedTable || opts?.foreignTable) continue;
+      const asc = opts?.ascending !== false;
+      const nullsFirst = opts?.nullsFirst ?? !asc;
+      const x = a[col];
+      const y = b[col];
+      if (x == null || y == null) {
+        if (x == null && y == null) continue;
+        return (x == null) === nullsFirst ? -1 : 1;
+      }
+      if (x === y) continue;
+      return (x < y ? -1 : 1) * (asc ? 1 : -1);
+    }
+    return 0;
   }
 
   coincide(r) {
@@ -202,6 +222,8 @@ class Consulta {
 
     if (this.op === "select") {
       salida = tabla.filter((r) => this.coincide(r)).map((r) => this.conEmbebidos(r, this.cols));
+      if (this.ordenes) salida.sort((a, b) => this.comparar(a, b));
+      if (this.tope != null) salida = salida.slice(0, this.tope);
       if (this.rango) salida = salida.slice(this.rango[0], this.rango[1] + 1);
     } else if (this.op === "update") {
       for (const r of tabla) {

@@ -4,5 +4,6 @@ import * as PriorizacionController from "../controllers/priorizacion.controller.
 const router = Router();
 
 router.get("/revision", PriorizacionController.obtenerRevision);
+router.get("/riesgo-capacidad", PriorizacionController.obtenerRiesgoCapacidad);
 
 export default router;
