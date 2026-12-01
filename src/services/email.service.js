@@ -18,20 +18,20 @@ import { sandboxOn, volcarCorreo } from "../config/sandbox.js";
    Todas aceptan varios correos separados por coma:
 
      TRASLADOS_MAIL_COMPRAS      → todos los motivos de faltante
-     TRASLADOS_MAIL_INVENTARIOS  → inventario inflado, comparativo del recibo y
-                                    errores al subir a SIESA
+     TRASLADOS_MAIL_INVENTARIOS  → SOLO los avisos de SIESA (error e incierto), en
+                                    el momento. Inventario fantasma, recibos y
+                                    manifiestos le llegan en el resumen diario de
+                                    las 23:00 (ver sinInventarios).
      TRASLADOS_MAIL_DESPACHOS    → cierre de recolección (SIEMPRE, haya o no
                                     faltantes). Default: la lista de compras.
-     TRASLADOS_MAIL_MANIFIESTO   → manifiesto de carga. Default: la lista de
-                                    inventarios + los extra. Está separada para
-                                    poder sumar a alguien al manifiesto sin
-                                    suscribirlo a las alertas técnicas.
+     TRASLADOS_MAIL_MANIFIESTO   → manifiesto de carga con PDF, en el momento.
+                                    Inventarios se filtra aunque esté acá.
 
    Y un MAPA sede → correos (no una lista: el destinatario depende del despacho):
 
      TRASLADOS_MAIL_COMPARATIVO_POR_SEDE
-       → comparativo del recibo para el líder de la bodega ORIGEN, además de
-         inventarios. Formato "SEDE:correo,correo;SEDE:correo".
+       → comparativo del recibo para el líder de la bodega ORIGEN, en el momento
+         (inventarios lo ve en el resumen diario). Formato "SEDE:correo,correo;SEDE:correo".
    ============================================= */
 
 const transporter = nodemailer.createTransport({
@@ -84,21 +84,29 @@ export const DESTINATARIOS = {
     process.env.TRASLADOS_MAIL_COMPRAS || COMPRAS_DEFAULT,
   ),
 
-  // MANIFIESTO DE CARGA — lista propia, y no es un capricho.
+  // MANIFIESTO DE CARGA — lista propia: sumar a alguien a `inventarios` "para que
+  // reciba el manifiesto" lo suscribiría también a los avisos de SIESA.
   //
-  // `inventarios` alimenta OTROS TRES correos además del manifiesto: la alerta de
-  // inventario inflado, el comparativo del recibo y el aviso de error al subir a
-  // SIESA. Sumar a alguien ahí "para que reciba el manifiesto" lo suscribía a los
-  // cuatro, incluidos los avisos técnicos que no le sirven de nada — y el que
-  // recibe correos que no le importan termina ignorando también los que sí.
-  //
-  // Arranca de la lista de inventarios para que nadie deje de recibir lo que ya
-  // recibía, y se le suman los que solo deben ver el manifiesto.
-  manifiesto: lista(
-    process.env.TRASLADOS_MAIL_MANIFIESTO,
-    [...INVENTARIOS, "Sgdanilo16@gmail.com"].join(","),
-  ),
+  // Inventarios YA NO va acá: recibe los manifiestos del día en el resumen de las
+  // 23:00 (ver sinInventarios). Quedan los que necesitan el PDF en el momento.
+  manifiesto: lista(process.env.TRASLADOS_MAIL_MANIFIESTO, "Sgdanilo16@gmail.com"),
 };
+
+/**
+ * Saca a inventarios de una lista de destinatarios.
+ *
+ * Inventarios recibe UN correo al día (23:00, lo arma backend-woocommerce con
+ * GET /api/integraciones/v1/resumen-dia) en vez de un correo por evento. Solo los
+ * avisos de SIESA le siguen llegando en el momento, porque piden actuar hoy.
+ *
+ * Se filtra al enviar, y no solo en los defaults, porque las listas vienen de
+ * variables de entorno que edita una persona: si alguien vuelve a poner a
+ * inventarios en TRASLADOS_MAIL_MANIFIESTO, recibiría el manifiesto dos veces.
+ */
+export function sinInventarios(destinatarios) {
+  const fuera = new Set(INVENTARIOS.map((c) => c.toLowerCase()));
+  return (destinatarios || []).filter((c) => !fuera.has(String(c).trim().toLowerCase()));
+}
 
 /* ─── Comparativo del recibo, por SEDE ORIGEN ──────────────────────────────
    El líder de cada bodega responde por lo que SALE de su bodega, así que pidió

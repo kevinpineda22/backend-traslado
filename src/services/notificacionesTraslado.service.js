@@ -3,7 +3,7 @@ import {
   DESTINATARIOS,
   emailConfigurado,
   destinatariosComparativoDeSede,
-  unirDestinatarios,
+  sinInventarios,
 } from "./email.service.js";
 import { nombreSede } from "../config/flujos.js";
 import { fechaHoraLegible } from "../config/tiempo.js";
@@ -18,15 +18,17 @@ import {
 /* =============================================
    Notificaciones de traslado (correo)
 
-   Al cerrar la recolección (estado → Recolectado) salen hasta 3 correos:
+   Al cerrar la recolección (estado → Recolectado) salen hasta 2 correos:
 
    1. CIERRE       → despachos. SIEMPRE, haya o no faltantes. Es el acuse de que
                      el despacho se cerró; su ausencia es la señal de que algo
                      falló, no de que "todo salió bien".
    2. FALTANTES    → compras. Solo si hay ítems con motivo.
-   3. INFLADO      → inventarios. Solo los ítems con 'inventario_inflado'.
 
-   Los tres son best-effort: una caída de SMTP no revierte el despacho.
+   El inventario fantasma ('inventario_inflado') ya no sale suelto: inventarios
+   lo ve en el resumen diario de las 23:00 (resumenDia.js).
+
+   Best-effort: una caída de SMTP no revierte el despacho.
    ============================================= */
 
 // Solo el TEXTO visible cambió (pedido de negocio): los valores internos
@@ -63,7 +65,7 @@ const num = (v) => (v == null ? "—" : Number(v));
 const celdaCodigo = (it) =>
   `<td style="padding:6px 10px;border:1px solid #e2e8f0;font-family:monospace;">${esc(it.codigo_item || "—")}</td>`;
 
-function filasTabla(items) {
+export function filasTabla(items) {
   return items
     .map(
       (it) => `
@@ -78,7 +80,7 @@ function filasTabla(items) {
     .join("");
 }
 
-const ENCABEZADOS_FALTANTES = ["Ítem", "Producto", "Pedido", "Recolectado", "Motivo"];
+export const ENCABEZADOS_FALTANTES = ["Ítem", "Producto", "Pedido", "Recolectado", "Motivo"];
 
 /**
  * Arma el HTML del correo. `filas` y `encabezados` se pasan desde afuera porque
@@ -212,22 +214,10 @@ export async function notificarFaltantesRecoleccion(despacho) {
     }),
   });
 
-  // 2. Inventarios — SOLO 'inventario_inflado'.
+  // Inventario fantasma ('inventario_inflado'): ya NO sale un correo suelto a
+  // inventarios. Va en el resumen diario de las 23:00 (ver resumenDia.js). Se
+  // sigue contando para el log.
   const inflados = items.filter((it) => it.motivo === MOTIVO_INFLADO);
-  if (inflados.length > 0) {
-    resultados.inventarios = await sendEmail({
-      to: DESTINATARIOS.inventarios,
-      subject: `Inventario inflado detectado — ${rutaResumen} (${inflados.length})`,
-      html: armarHtml({
-        despacho,
-        titulo: "Posible inventario inflado",
-        intro: `Durante la recolección se detectaron ${inflados.length} producto(s) con inventario que no coincide con la existencia física. Revisar:`,
-        filas: filasTabla(inflados),
-        // Rojo: no es un faltante de surtido, es el inventario del ERP mintiendo.
-        acento: MARCA.rojo,
-      }),
-    });
-  }
 
   return {
     enviados: Object.values(resultados).filter((r) => r?.success).length,
@@ -238,13 +228,14 @@ export async function notificarFaltantesRecoleccion(despacho) {
 
 /* =============================================
    #2 — Correos del cierre de AUDITORÍA y de ERROR de subida a SIESA.
-   Ambos van al líder de inventarios (DESTINATARIOS.inventarios →
-   Inventarios@merkahorrosas.com). Best-effort: nunca tumban el flujo.
+   El error de SIESA va a inventarios EN EL MOMENTO (pide actuar hoy). El
+   comparativo va solo al líder de la bodega origen; inventarios lo ve en el
+   resumen diario. Best-effort: nunca tumban el flujo.
    ============================================= */
 
-const ENCABEZADOS_COMPARATIVO = ["Ítem", "Producto", "Enviado (UND)", "Contado (UND)", "Diferencia"];
+export const ENCABEZADOS_COMPARATIVO = ["Ítem", "Producto", "Enviado (UND)", "Contado (UND)", "Diferencia"];
 
-const DECISION_LABEL = {
+export const DECISION_LABEL = {
   aprobado: "Aprobado",
   inconsistencia: "Recibido con inconsistencia",
   rechazado: "Rechazado",
@@ -265,18 +256,26 @@ function salioDeOrigen(it) {
  * (obtenerDetalle los omite), así que aparecerían como diferencia fantasma
  * "despachó X, contó 0". Misma regla que ocultoParaAuditor en despacho.service.
  */
-function filasComparativo(items) {
-  return items
-    .filter(
-      (it) =>
-        (salioDeOrigen(it) || it.agregado_por_auditor || it.no_recibido) &&
-        it.siesa_omitido !== true,
-    )
+export function itemsDelComparativo(items) {
+  return (items || []).filter(
+    (it) =>
+      (salioDeOrigen(it) || it.agregado_por_auditor || it.no_recibido) &&
+      it.siesa_omitido !== true,
+  );
+}
+
+/** Enviado vs Contado de un renglón, en UND. Una sola regla para el correo y el resumen diario. */
+export function diferenciaComparativo(it) {
+  const noRecibido = it.no_recibido === true;
+  const enviado = (Number(it.cantidad_despachador) || 0) * (Number(it.factor) || 1);
+  const contado = noRecibido ? 0 : (Number(it.cantidad_auditor) || 0);
+  return { noRecibido, enviado, contado, dif: contado - enviado };
+}
+
+export function filasComparativo(items) {
+  return itemsDelComparativo(items)
     .map((it) => {
-      const noRecibido = it.no_recibido === true;
-      const enviado = (Number(it.cantidad_despachador) || 0) * (Number(it.factor) || 1);
-      const contado = noRecibido ? 0 : (Number(it.cantidad_auditor) || 0);
-      const dif = contado - enviado;
+      const { noRecibido, enviado, contado, dif } = diferenciaComparativo(it);
       const color = noRecibido ? "#b91c1c" : dif === 0 ? "#16a34a" : "#dc2626";
       const extra = [];
       if (it.agregado_por_auditor) extra.push('agregado en el recibo');
@@ -314,13 +313,12 @@ export async function enviarComparativoAuditoria(despacho, decision, { canastill
   const ruta = `${nombreSede(despacho.origen)} → ${nombreSede(despacho.destino)}`;
   const decisionTxt = DECISION_LABEL[decision] || decision || "—";
 
-  // Además de inventarios (que ve TODOS los recibos), el líder de la bodega de
-  // donde SALIÓ la mercancía. Se resuelve por `origen` y no por `destino` a
-  // propósito: quien responde por el conteo del despacho es la bodega que lo
-  // armó, y es ahí donde una diferencia se puede corregir. Sedes sin nadie
-  // configurado devuelven [] y el correo sale igual que antes.
-  const lideresDeSede = destinatariosComparativoDeSede(despacho?.origen);
-  const to = unirDestinatarios(DESTINATARIOS.inventarios, lideresDeSede);
+  // Solo el líder de la bodega de donde SALIÓ la mercancía: es quien puede
+  // corregir una diferencia del conteo. Inventarios ve TODOS los recibos en el
+  // resumen diario de las 23:00, no un correo por recibo. Sede sin líder
+  // configurado → no sale correo suelto.
+  const to = sinInventarios(destinatariosComparativoDeSede(despacho?.origen));
+  if (to.length === 0) return { success: true, omitido: "resumen_diario" };
 
   return sendEmail({
     to,
@@ -551,8 +549,8 @@ export async function notificarRecoleccionCerrada(despacho) {
 
 /**
  * HTML del correo del manifiesto. Se exporta aparte de `enviarManifiestoCarga`
- * para poder verlo sin mandar un correo de verdad: el envío va a inventarios, así
- * que revisar el maquetado no puede depender de dispararlo.
+ * para poder verlo sin mandar un correo de verdad: revisar el maquetado no puede
+ * depender de dispararlo.
  *
  * El correo lleva TODOS los campos del manifiesto, no un resumen.
  *
@@ -684,10 +682,13 @@ export async function enviarManifiestoCarga(despacho, manifiesto, pdfBase64) {
     );
   }
 
+  // Inventarios ve los camiones del día en el resumen de las 23:00; acá solo van
+  // los que necesitan el PDF en el momento. Ver DESTINATARIOS.manifiesto.
+  const to = sinInventarios(DESTINATARIOS.manifiesto);
+  if (to.length === 0) return { success: true, omitido: "resumen_diario" };
+
   return sendEmail({
-    // Lista propia del manifiesto: incluye a inventarios y a quien además deba
-    // tener el documento, sin sumarlo a las alertas técnicas. Ver DESTINATARIOS.
-    to: DESTINATARIOS.manifiesto,
+    to,
     subject: `Manifiesto de carga — ${ruta} (despacho ${numero})`,
     html: htmlManifiestoCarga(despacho, manifiesto, Boolean(attachments)),
     attachments,

@@ -63,6 +63,12 @@ router.post(
   ContenedoresController.asignar,
 );
 router.post("/:id/contenedores/:cid/cerrar", validators.accionContenedor, ContenedoresController.cerrar);
+// Paca incompleta (044): el renglón pasa a UND con lo que ya tenía en canastillas.
+router.post(
+  "/:id/items/:itemId/pasar-a-und",
+  validators.accionContenedor,
+  ContenedoresController.pasarRenglonAUnd,
+);
 router.post("/:id/contenedores/:cid/reabrir", validators.accionContenedor, ContenedoresController.reabrir);
 router.delete("/:id/contenedores/:cid", ContenedoresController.borrar);
 // Recepción por canastilla, vista del admin (038).

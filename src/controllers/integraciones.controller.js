@@ -1,5 +1,7 @@
 import { createError } from "../middleware/errorHandler.js";
 import * as NovedadModel from "../models/Novedad.model.js";
+import { obtenerResumenDia } from "../services/resumenDia.service.js";
+import { esFechaValida, fechaISOColombia } from "../config/tiempo.js";
 
 /**
  * Controladores de la superficie de INTEGRACIONES (consumo por otras áreas).
@@ -103,6 +105,24 @@ export async function listarNovedades(req, res, next) {
 export async function listarTipos(_req, res, next) {
   try {
     res.json({ ok: true, data: NovedadModel.tiposNovedad() });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /api/integraciones/v1/resumen-dia?fecha=AAAA-MM-DD
+ *
+ * Resumen del día de Traslados para el correo de las 23:00 a inventarios (lo
+ * consume backend-woocommerce, que arma el correo con todas las secciones).
+ * Sin `fecha`: hoy en Colombia. Devuelve totales y el HTML de la sección.
+ */
+export async function resumenDia(req, res, next) {
+  try {
+    const fecha = String(req.query.fecha || fechaISOColombia());
+    if (!esFechaValida(fecha)) throw createError(400, "fecha debe ser AAAA-MM-DD.");
+    const resumen = await obtenerResumenDia(fecha);
+    res.json({ ok: true, ...resumen });
   } catch (error) {
     next(error);
   }

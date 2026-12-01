@@ -902,6 +902,7 @@ export async function obtenerManifiesto(despachoId) {
  * `motivo` (opcional): motivo del faltante — ver ItemModel.MOTIVOS_FALTANTE.
  * `despachoId`: el renglón TIENE que ser de ese despacho (ver el modelo).
  * `opts.exigirAsignacion`: cola por usuario (047), ver `ItemModel.updateCantidadDespachador`.
+ * `opts.conteo`: `{unidad, factor}` en que contó el celular (044), ver `ItemModel.factorDeCuadre`.
  */
 export async function registrarRecoleccion(itemId, cantidad, agotado, motivo = null, nueva_um = null, nueva_cant_admin = null, nuevo_factor = null, recolectadoPor = null, despachoId = null, cantidadSuelta = null, motivoNota = null, opts = {}) {
   return ItemModel.updateCantidadDespachador(itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota, opts);
@@ -997,7 +998,11 @@ export async function registrarLoteRecoleccion(despachoId, items, despachadorId 
           despachoId,
           item.cantidad_suelta ?? null,
           item.motivo_nota ?? null,
-          { exigirAsignacion },
+          {
+            exigirAsignacion,
+            // Unidad en la que contó el celular (044). Ver Item.model → factorDeCuadre.
+            conteo: item.unidad_conteo ? { unidad: item.unidad_conteo, factor: item.factor_conteo ?? null } : null,
+          },
         ),
       ),
     );

@@ -47,3 +47,39 @@ export function fechaHoraLegible(d = new Date()) {
     hour12: false,
   });
 }
+
+/** Hora sola ("08:38"), en hora de Colombia. Para tablas donde la fecha ya es el día. */
+export function horaLegible(d = new Date()) {
+  return new Date(d).toLocaleTimeString("es-CO", {
+    timeZone: ZONA,
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+/** "AAAA-MM-DD" de hoy (o del instante dado) en Colombia. */
+export function fechaISOColombia(d = new Date()) {
+  return FMT_COMPACTA.format(new Date(d));
+}
+
+/** ¿Es un "AAAA-MM-DD" que existe en el calendario? ("2026-02-30" no). */
+export function esFechaValida(fecha) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fecha || ""))) return false;
+  const d = new Date(`${fecha}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === fecha;
+}
+
+/**
+ * Rango [desde, hasta) en ISO UTC que cubre el día COMPLETO en Colombia.
+ * 2026-11-30 → 2026-11-30T05:00:00.000Z … 2026-12-01T05:00:00.000Z
+ *
+ * Filtrar "el día" con fechas UTC corta la jornada a las 7 PM: lo que pasa de ahí
+ * a medianoche cae en el día siguiente.
+ */
+export function rangoDiaColombia(fecha) {
+  if (!esFechaValida(fecha)) throw new Error(`Fecha inválida: ${fecha}`);
+  const desde = new Date(`${fecha}T00:00:00-05:00`);
+  const hasta = new Date(desde.getTime() + 24 * 60 * 60 * 1000);
+  return { desde: desde.toISOString(), hasta: hasta.toISOString() };
+}

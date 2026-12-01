@@ -51,8 +51,25 @@ export async function listarPorDespacho(despachoId) {
     .order("id", { ascending: true });
   if (errItems) throw new Error(`Error al leer el contenido de los contenedores: ${errItems.message}`);
 
+  // La unidad del renglón viaja con cada fila (044): si otro celular pasó un
+  // producto a UND (paca incompleta), las cantidades de acá ya vienen
+  // multiplicadas, y el panel lo detecta comparando con la unidad que tiene él
+  // para releer el renglón. Sin esto mostraría "25 P25" donde hay 25 unidades.
+  const idsItems = [...new Set((filas || []).map((f) => f.item_id))];
+  const unidadPorItem = new Map();
+  if (idsItems.length) {
+    const { data: renglones, error: errUm } = await supabase
+      .from("traslados_items")
+      .select("id, unidad_medida")
+      .in("id", idsItems);
+    if (errUm) throw new Error(`Error al leer la unidad de los productos: ${errUm.message}`);
+    for (const r of renglones || []) unidadPorItem.set(r.id, r.unidad_medida || "UND");
+  }
+
   const porContenedor = new Map(contenedores.map((c) => [c.id, []]));
-  for (const f of filas || []) porContenedor.get(f.contenedor_id)?.push(f);
+  for (const f of filas || []) {
+    porContenedor.get(f.contenedor_id)?.push({ ...f, unidad_medida: unidadPorItem.get(f.item_id) || null });
+  }
   return contenedores.map((c) => ({ ...c, items: porContenedor.get(c.id) || [] }));
 }
 
@@ -263,6 +280,22 @@ export async function escribirAsignacion(contenedorId, itemId, cantidad, por) {
     { onConflict: "contenedor_id,item_id" },
   );
   if (error) throw new Error(`Error al guardar el producto en el contenedor: ${error.message}`);
+}
+
+/**
+ * Pasa un renglón a UND multiplicando por el factor, en una sola transacción, lo
+ * pedido, lo suelto, el total y lo de cada contenedor (migración 044). Idempotente:
+ * un renglón que ya está en UND vuelve con `convertido: false`.
+ *
+ * @returns {Promise<{ok:boolean, convertido?:boolean, factor?:number, unidad_anterior?:string, codigo?:string}>}
+ */
+export async function pasarRenglonAUnd(itemId, despachoId) {
+  const { data, error } = await supabase.rpc("traslados_renglon_a_und", {
+    p_item_id: itemId,
+    p_despacho_id: despachoId,
+  });
+  if (error) throw new Error(`Error al pasar el producto a UND: ${error.message}`);
+  return data || { ok: false };
 }
 
 /**
