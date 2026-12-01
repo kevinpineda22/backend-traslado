@@ -1356,7 +1356,8 @@ export async function cerrarGrupo(grupoId, { admin } = {}) {
     try {
       const cab = await DespachoModel.findCabecera(p.id);
       if (!cab) continue;
-      const dev = await DespachoModel.devolverSinAsignarABorrador(cab);
+      // Con el grupo la devolución es atómica (051); `desajustes` llega [] (o poblado en el respaldo JS).
+      const dev = await DespachoModel.devolverSinAsignarABorrador(cab, { grupoId });
       salida.devueltos_a_borrador += dev.movidos;
       if (dev.borrador_id) salida.borrador_id = dev.borrador_id;
       salida.desajustes_borrador.push(...(dev.desajustes ?? []).map((d) => ({ parte_id: p.id, ...d })));

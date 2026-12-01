@@ -58,6 +58,12 @@ export const ERRORES_COLA = {
     "El despacho cambió de estado o de dueño mientras se cerraba",
     "ESTADO_CAMBIADO",
   ],
+  // 051 (devolver al Borrador): tras 3 vueltas no hubo un Borrador de la ruta que usar; reintentar cerrar es seguro.
+  TRASLADOS_BORRADOR_NO_DISPONIBLE: [
+    409,
+    "No se pudo obtener el listado en curso de la ruta. Reintentá cerrar el grupo.",
+    "BORRADOR_NO_DISPONIBLE",
+  ],
 };
 
 // 55P03 = lock_not_available: una función con `lock_timeout` esperó de más el lock del grupo
@@ -206,6 +212,33 @@ export async function cerrarParteResuelta({ grupoId, parteId }) {
     },
   );
   return data ? data.despacho : null;
+}
+
+/**
+ * Devolver al Borrador de la ruta (051): muda lo libre y sin tocar de una parte viva a UN Borrador,
+ * en una transacción bajo el lock del grupo (nunca a un despacho publicado, nunca un Borrador
+ * duplicado). `desajustes` es SIEMPRE []. Devuelve `null` si la 051 no está aplicada (el llamador
+ * cae al camino JS). Errores: 404 PARTE_NO_EXISTE, 409 PARTE_OTRO_GRUPO, 409 BORRADOR_NO_DISPONIBLE,
+ * 503 COLA_OCUPADA.
+ * @returns {Promise<{movidos: number, borrador_id: string|null, desajustes: []}|null>}
+ */
+export function devolverABorrador({ grupoId, parteId }) {
+  return llamarRpc(
+    "traslados_devolver_a_borrador",
+    { p_grupo: grupoId, p_parte: parteId },
+    {
+      opcional: true,
+      migracion: "051",
+      validar: (d) =>
+        d !== null &&
+        typeof d === "object" &&
+        !Array.isArray(d) &&
+        Number.isInteger(d.movidos) &&
+        d.movidos >= 0 &&
+        (d.borrador_id === null || typeof d.borrador_id === "string") &&
+        Array.isArray(d.desajustes),
+    },
+  );
 }
 
 /**

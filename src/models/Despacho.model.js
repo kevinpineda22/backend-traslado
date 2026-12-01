@@ -2549,11 +2549,43 @@ function enTandasDeUnidades(unidades) {
  * movieron todas las filas pedidas y los desajustes se devuelven en `desajustes`.
  * Si no hay nada que mudar (o no se pudo mudar nada) no queda ningún Borrador nuevo.
  *
+ * Con `grupoId` (cerrarGrupo siempre lo pasa) corre ATÓMICO en `traslados_devolver_a_borrador`
+ * (051): una transacción bajo el lock del grupo, con el Borrador bloqueado mientras se escribe en
+ * él, así que `desajustes` es SIEMPRE []. Sin la 051 (o sin `grupoId`) se usa el camino JS de
+ * arriba, que sigue devolviendo `desajustes` poblados, y la ventana de carrera sigue abierta.
+ *
  * @param {{id: string, flujo?: string, origen: string, destino: string, criterios?: any, admin_id?: string|null}} parte
+ * @param {{grupoId?: string}} [opts]
  * @returns {Promise<{movidos: number, borrador_id: string|null,
  *   desajustes: {codigo_item: string, esperadas: number, movidas: number}[]}>}
  */
-export async function devolverSinAsignarABorrador(parte) {
+export async function devolverSinAsignarABorrador(parte, { grupoId } = {}) {
+  if (grupoId) {
+    const atomico = await ColaModel.devolverABorrador({ grupoId, parteId: parte.id });
+    if (atomico) return { movidos: atomico.movidos, borrador_id: atomico.borrador_id, desajustes: [] };
+  }
+  return devolverSinAsignarABorradorPorLotes(parte);
+}
+
+/**
+ * Reinicios que sufre un renglón al volver al Borrador (la foto —bucket, clase, stock...— NO se
+ * toca). `despacho_id` se agrega aparte. La función PG 051 aplica EXACTAMENTE estas columnas y
+ * valores: un test estático las compara.
+ * CONTRATO DE PRUEBA: se exporta solo para que test/priorizacion.devolver-borrador-sql.test.js lo
+ * compare con el UPDATE de sql/051; si se cambia acá, hay que cambiar la 051 (y viceversa).
+ */
+export const CAMBIOS_DEVOLVER = Object.freeze({
+  recolectado_por: null,
+  cantidad_despachador: null,
+  cantidad_suelta: null,
+  motivo: null,
+  agotado: false,
+  asignado_a: null,
+  asignado_at: null,
+});
+
+/** Camino JS (sin la 051): lotes sin transacción + verificación por unidad. Ver `devolverSinAsignarABorrador`. */
+async function devolverSinAsignarABorradorPorLotes(parte) {
   const filas = await ColaModel.leerFilasVivas([parte.id]);
   const porProducto = new Map();
   for (const f of filas) {
@@ -2569,16 +2601,7 @@ export async function devolverSinAsignarABorrador(parte) {
   if (unidades.length === 0) return { movidos: 0, borrador_id: null, desajustes: [] };
 
   const { id: borradorId, creado } = await obtenerOCrearBorradorDeRuta(parte);
-  const CAMBIOS = {
-    despacho_id: borradorId,
-    recolectado_por: null,
-    cantidad_despachador: null,
-    cantidad_suelta: null,
-    motivo: null,
-    agotado: false,
-    asignado_a: null,
-    asignado_at: null,
-  };
+  const CAMBIOS = { despacho_id: borradorId, ...CAMBIOS_DEVOLVER };
   let movidos = 0;
   const desajustes = [];
   try {
@@ -2615,7 +2638,8 @@ export async function devolverSinAsignarABorrador(parte) {
     await borrarBorradorVacio(borradorId);
     return { movidos: 0, borrador_id: null, desajustes };
   }
-  return { movidos, borrador_id: borradorId, desajustes };
+  // Igual que la función PG: sin renglones mudados no se informa ningún Borrador.
+  return { movidos, borrador_id: movidos === 0 ? null : borradorId, desajustes };
 }
 
 /**
