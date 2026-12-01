@@ -1,6 +1,7 @@
 import { createError } from "../middleware/errorHandler.js";
 import * as NovedadModel from "../models/Novedad.model.js";
-import { obtenerResumenDia } from "../services/resumenDia.service.js";
+import { obtenerResumenDia, confirmarAvisados } from "../services/resumenDia.service.js";
+import { idsAvisadosDelCuerpo } from "../services/resumenDia.js";
 import { esFechaValida, fechaISOColombia } from "../config/tiempo.js";
 
 /**
@@ -123,6 +124,31 @@ export async function resumenDia(req, res, next) {
     if (!esFechaValida(fecha)) throw createError(400, "fecha debe ser AAAA-MM-DD.");
     const resumen = await obtenerResumenDia(fecha);
     res.json({ ok: true, ...resumen });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /v1/resumen-dia/avisados  { ids: [uuid, ...] }
+ *
+ * LA ÚNICA ESCRITURA de esta superficie, y acotada a propósito: no toca el estado
+ * del despacho, solo anota que a inventarios ya se le avisó su problema de SIESA
+ * (sql/052) para que el resumen de mañana no se lo repita. La hace quien MANDÓ el
+ * correo, después de mandarlo: si la anotara el GET, una vista previa o una caída
+ * del SMTP dejarían marcado algo que Tomás nunca vio.
+ *
+ * Solo el consumidor `woocommerce` (el que arma el resumen) puede llamarla.
+ */
+export async function resumenDiaAvisados(req, res, next) {
+  try {
+    if (req.consumidor !== "woocommerce") {
+      throw createError(403, "Solo el resumen diario (woocommerce) confirma avisos.");
+    }
+    const { ids, error } = idsAvisadosDelCuerpo(req.body);
+    if (error) throw createError(400, error);
+    const marcados = await confirmarAvisados(ids);
+    res.json({ ok: true, recibidos: ids.length, marcados });
   } catch (error) {
     next(error);
   }

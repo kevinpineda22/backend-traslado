@@ -272,6 +272,21 @@ export async function descartarListado(id) {
 }
 
 /**
+ * Si el correo de SIESA le llegó a inventarios, lo anota (sql/052) para que el
+ * resumen de las 23:00 no se lo repita. Solo con `success`: un correo que no
+ * salió no cuenta como aviso, y ese traslado tiene que ir en el resumen.
+ * Nunca lanza.
+ */
+async function marcarAvisadoSiFueEnviado(id, aviso) {
+  if (!aviso?.success) return;
+  try {
+    await DespachoModel.marcarSiesaAvisado([id]);
+  } catch (e) {
+    console.error(`[despacho] no se pudo anotar el aviso SIESA de ${id}:`, e.message);
+  }
+}
+
+/**
  * Cambiar estado de un despacho.
  *
  * El cierre son DOS pasos desde la 017, porque contar y cargar el camión ocurren
@@ -591,9 +606,10 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
         // Sin la consulta de tránsito no hay barrido que lo resuelva, así que no
         // se le promete a nadie una verificación que no va a ocurrir.
         const situacion = consultaConfigurada() ? "detectado" : "trabado";
-        await enviarInciertoSiesa(despacho, { situacion, detalle: r.motivo }).catch((e) =>
+        const aviso = await enviarInciertoSiesa(despacho, { situacion, detalle: r.motivo }).catch((e) =>
           console.error("[despacho] correo de incierto SIESA falló:", e.message),
         );
+        await marcarAvisadoSiFueEnviado(id, aviso);
       } else if (r?.esperandoEntrada) {
         // NO es un error: la salida entró y la entrada sale sola en unos minutos
         // (SIESA necesita ese rato para dejar la salida lista). Sin esta rama,
@@ -601,9 +617,10 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
         // alarma que suena siempre es una alarma que nadie mira.
         console.log(`[despacho] ${id}: salida en SIESA, la entrada queda en cola.`);
       } else if (r && (r.estado === "fallido" || r.estado === "pendiente")) {
-        await enviarErrorSiesa(despacho, r).catch((e) =>
+        const aviso = await enviarErrorSiesa(despacho, r).catch((e) =>
           console.error("[despacho] correo de error SIESA falló:", e.message),
         );
+        await marcarAvisadoSiFueEnviado(id, aviso);
       }
     } catch (err) {
       console.error("[despacho] envío a SIESA falló (queda pendiente):", err.message);

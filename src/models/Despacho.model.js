@@ -1366,6 +1366,37 @@ export async function marcarSiesaPendiente(id) {
 }
 
 /**
+ * Deja constancia de que a inventarios ya se le avisó el problema de SIESA de
+ * estos despachos (sql/052). El resumen de las 23:00 solo lista los que NO tienen
+ * marca: Tomás no quiere recibir de noche lo que ya le llegó en el día.
+ *
+ * `.is(null)`: la marca es la del PRIMER aviso. Pisarla no cambia nada para el
+ * resumen y borraría cuándo se enteró por primera vez.
+ *
+ * Nunca lanza: devuelve cuántos marcó, o null si falló. Que falle solo significa
+ * que el traslado puede volver a aparecer en el resumen, y eso es preferible a
+ * tumbar el flujo que mandó el correo.
+ *
+ * @param {string[]} ids
+ * @returns {Promise<number|null>}
+ */
+export async function marcarSiesaAvisado(ids) {
+  const lista = (ids || []).filter(Boolean);
+  if (!lista.length) return 0;
+  const { data, error } = await supabase
+    .from(TABLE)
+    .update({ siesa_avisado_at: new Date().toISOString() })
+    .in("id", lista)
+    .is("siesa_avisado_at", null)
+    .select("id");
+  if (error) {
+    console.error(`[despacho] no se pudo marcar siesa_avisado_at: ${error.message}`);
+    return null;
+  }
+  return data?.length ?? 0;
+}
+
+/**
  * Registrar qué auditor cerró el despacho.
  */
 export async function updateAuditor(id, auditorId) {

@@ -1769,10 +1769,16 @@ async function trabar(despacho, motivo, n, at, accion) {
   return { accion, motivo };
 }
 
-/** Correo best-effort: que falle el SMTP no puede tumbar el barrido. */
+/**
+ * Correo best-effort: que falle el SMTP no puede tumbar el barrido. Si salió,
+ * queda anotado (sql/052) para que el resumen de las 23:00 no lo repita.
+ */
 async function avisar(despacho, payload) {
   try {
-    await enviarInciertoSiesa(despacho, payload);
+    const res = await enviarInciertoSiesa(despacho, payload);
+    if (res?.success) {
+      await marcar(despacho.id, { siesa_avisado_at: new Date().toISOString() });
+    }
   } catch (e) {
     console.error(`[requisicion] aviso de incierto no salió (${despacho.id}): ${e.message}`);
   }

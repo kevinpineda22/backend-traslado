@@ -1,2 +1,5 @@
 sql/** text eol=lf
 *.sql text eol=lf
+# Los golden se comparan BYTE A BYTE contra JSON.stringify (LF). Con autocrlf en
+# Windows se bajaban en CRLF y los 5 tests golden fallaban sin que cambiara nada.
+test/golden/fixtures/** text eol=lf

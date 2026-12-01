@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { armarResumenDia, renderResumenHtml } from "../src/services/resumenDia.js";
+import { armarResumenDia, renderResumenHtml, idsAvisadosDelCuerpo } from "../src/services/resumenDia.js";
 import { sinInventarios } from "../src/services/email.service.js";
 import { rangoDiaColombia, esFechaValida } from "../src/config/tiempo.js";
 
@@ -108,4 +108,43 @@ test("sinInventarios saca a inventarios sin distinguir mayúsculas y deja al res
     ["Liderbodegaplaza@merkahorrosas.com"],
   );
   assert.deepEqual(sinInventarios(["Inventarios@merkahorrosas.com"]), []);
+});
+
+/* -----------------------------------------------------------------------------
+   Tomás (01/12/2026): de noche, NADA que ya le llegó en el día. Los avisos de
+   SIESA del momento no se repiten; la sección solo trae los que nunca se le
+   avisaron (el filtro está en la consulta, sql/052) y lo dice con todas las letras.
+   ----------------------------------------------------------------------------- */
+
+test("SIESA sin avisos pendientes: dice que lo de hoy ya le llegó, no 'no hay problemas'", () => {
+  const html = renderResumenHtml(
+    armarResumenDia({
+      fecha: "2026-11-30",
+      manifiestos: [{ despacho_id: "x", created_at: "2026-11-30T15:00:00Z", traslados_despachos: despacho() }],
+    }),
+  );
+  assert.match(html, /que no se le avisaron/);
+  assert.match(html, /ya le llegaron por correo en el momento/);
+});
+
+test("SIESA silenciosos: aclara que no le llegó correo y que no se repiten", () => {
+  const html = renderResumenHtml(
+    armarResumenDia({
+      fecha: "2026-11-30",
+      siesaAbiertos: [despacho({ siesa_estado: "fallido", siesa_intentos: 3, updated_at: "2026-11-30T15:00:00Z" })],
+    }),
+  );
+  assert.match(html, /sin que le llegara un correo/);
+  assert.match(html, /no vuelven a aparecer/);
+  assert.doesNotMatch(html, /ya se avisó por correo/);
+});
+
+test("acuse de avisados: valida uuids, tope y quita repetidos", () => {
+  const a = "5f4ed946-0000-0000-0000-000000000001";
+  assert.deepEqual(idsAvisadosDelCuerpo({ ids: [a, a.toUpperCase()] }), { ids: [a] });
+  assert.ok(idsAvisadosDelCuerpo({}).error);
+  assert.ok(idsAvisadosDelCuerpo({ ids: [] }).error);
+  assert.ok(idsAvisadosDelCuerpo({ ids: ["111-900"] }).error);
+  assert.ok(idsAvisadosDelCuerpo({ ids: [42] }).error);
+  assert.ok(idsAvisadosDelCuerpo({ ids: Array(201).fill(a) }).error);
 });

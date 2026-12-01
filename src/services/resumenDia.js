@@ -37,6 +37,21 @@ export const DECISION_POR_ESTADO = {
 
 const MOTIVO_INFLADO = "inventario_inflado";
 const TOPE_SIESA = 30;
+const TOPE_IDS_AVISADOS = 200; // = el .limit() de traerSiesaAbiertos
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Valida el cuerpo de POST /v1/resumen-dia/avisados. Devuelve `{ ids }` sin
+ * repetidos, o `{ error }` con el porqué.
+ */
+export function idsAvisadosDelCuerpo(cuerpo) {
+  const ids = cuerpo?.ids;
+  if (!Array.isArray(ids) || ids.length === 0) return { error: "ids debe ser una lista no vacía." };
+  if (ids.length > TOPE_IDS_AVISADOS) return { error: `Máximo ${TOPE_IDS_AVISADOS} ids por llamada.` };
+  const malo = ids.find((id) => typeof id !== "string" || !UUID.test(id));
+  if (malo !== undefined) return { error: `id inválido: ${String(malo).slice(0, 60)}` };
+  return { ids: [...new Set(ids.map((id) => id.toLowerCase()))] };
+}
 
 const esc = (v) =>
   String(v ?? "")
@@ -56,7 +71,7 @@ const corto = (id) => String(id || "").slice(0, 8).toUpperCase();
  * @param {Array}  p.recolecciones  despachos cuya recolección cerró hoy, con `traslados_items`
  * @param {Array}  p.recibos        despachos cuyo recibo se firmó hoy, con `traslados_items` y `canastillas` (texto|null)
  * @param {Array}  p.manifiestos    filas de traslados_manifiestos creadas hoy, con `traslados_despachos` {origen,destino}
- * @param {Array}  p.siesaAbiertos  despachos con siesa_estado pendiente/fallido/incierto (foto al momento)
+ * @param {Array}  p.siesaAbiertos  despachos abiertos en SIESA que NUNCA se le avisaron a inventarios (sql/052)
  */
 export function armarResumenDia({
   fecha,
@@ -195,8 +210,10 @@ function seccionManifiestos(manifiestos) {
 }
 
 function seccionSiesa(abiertos) {
-  const titulo = `<h4 ${H4}>Traslados sin cerrar en SIESA</h4>`;
-  if (!abiertos.length) return `${titulo}<p ${NADA}>Ningún traslado quedó pendiente de subir a SIESA.</p>`;
+  const titulo = `<h4 ${H4}>Traslados sin cerrar en SIESA que no se le avisaron</h4>`;
+  if (!abiertos.length) {
+    return `${titulo}<p ${NADA}>Ninguno. Los problemas de SIESA de hoy ya le llegaron por correo en el momento y no se repiten acá.</p>`;
+  }
   const visibles = abiertos.slice(0, TOPE_SIESA);
   const filas = visibles
     .map((d) => {
@@ -215,14 +232,14 @@ function seccionSiesa(abiertos) {
     abiertos.length > visibles.length
       ? `<p style="font-size:12px;color:#6b7280">… y ${abiertos.length - visibles.length} más. Véalos en el panel de Traslados.</p>`
       : "";
-  return `${titulo}<p style="font-size:13px;margin:0 0 6px">Estado al momento de este correo. Cada uno ya se avisó por correo cuando ocurrió.</p>
+  return `${titulo}<p style="font-size:13px;margin:0 0 6px">Estos quedaron abiertos <b>sin que le llegara un correo</b> (por ejemplo, el sistema agotó los reintentos). Se listan una sola vez: no vuelven a aparecer en el resumen de mañana.</p>
 ${tabla(["Ruta", "Estado", "Intentos", "Última novedad", "Detalle", "Despacho"], filas)}${resto}`;
 }
 
 /** Fragmento HTML de la sección Traslados. */
 export function renderResumenHtml(resumen) {
   if (resumen.sin_novedades) {
-    return `<p style="font-size:14px">Hoy no hubo recolecciones con inventario fantasma, recibos finalizados ni camiones cargados, y no hay traslados pendientes en SIESA.</p>`;
+    return `<p style="font-size:14px">Hoy no hubo recolecciones con inventario fantasma, recibos finalizados ni camiones cargados, y no hay traslados de SIESA sin avisar.</p>`;
   }
   return [
     seccionInflados(resumen.inflados),

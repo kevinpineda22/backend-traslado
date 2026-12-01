@@ -1,4 +1,5 @@
 import { supabase } from "../config/supabase.js";
+import * as DespachoModel from "../models/Despacho.model.js";
 import { rangoDiaColombia } from "../config/tiempo.js";
 import * as RecepcionContenedores from "./recepcionContenedores.service.js";
 import { armarResumenDia, renderResumenHtml, DECISION_POR_ESTADO } from "./resumenDia.js";
@@ -64,14 +65,21 @@ async function traerManifiestos({ desde, hasta }) {
 }
 
 /**
- * Traslados que hoy siguen sin cerrar en SIESA, sin importar el día en que
- * fallaron: es una foto del estado al correr el reporte, no un evento del día.
+ * Traslados sin cerrar en SIESA de los que a inventarios NUNCA se le avisó
+ * (sql/052). Tomás pidió no recibir de noche nada que ya le llegó en el día: los
+ * que dispararon correo en el momento no van. Quedan los silenciosos — sobre
+ * todo los 'fallido' que el cron deja al agotar reintentos sin mandar nada.
+ *
+ * Sin filtro de fecha a propósito: un silencioso de ayer que nadie vio sigue
+ * siendo noticia. No se repite porque, al mandarse el resumen, backend-woocommerce
+ * confirma los ids (POST /v1/resumen-dia/avisados) y quedan marcados.
  */
 async function traerSiesaAbiertos() {
   const { data, error } = await supabase
     .from("traslados_despachos")
     .select("id, origen, destino, siesa_estado, siesa_intentos, siesa_error, updated_at")
     .in("siesa_estado", ESTADOS_SIESA_ABIERTOS)
+    .is("siesa_avisado_at", null)
     .order("updated_at", { ascending: false })
     .limit(200);
   if (error) throw new Error(`Resumen: SIESA — ${error.message}`);
@@ -97,5 +105,20 @@ export async function obtenerResumenDia(fecha) {
     totales: resumen.totales,
     sin_novedades: resumen.sin_novedades,
     html: renderResumenHtml(resumen),
+    // Los que este resumen le avisa por primera vez. El que manda el correo los
+    // confirma DESPUÉS de enviarlo; una vista previa no confirma nada.
+    siesa_ids: resumen.siesaAbiertos.map((d) => d.id),
   };
+}
+
+/**
+ * Acuse del resumen ya enviado: marca como avisados los traslados de SIESA que
+ * fueron en él. Lanza si la base falla — el que llama (woocommerce) lo loguea,
+ * y el costo es solo que mañana vuelvan a aparecer.
+ * @param {string[]} ids
+ */
+export async function confirmarAvisados(ids) {
+  const marcados = await DespachoModel.marcarSiesaAvisado(ids);
+  if (marcados == null) throw new Error("No se pudo anotar el aviso en la base.");
+  return marcados;
 }

@@ -31,5 +31,7 @@ router.get("/v1/novedades/tipos", IntegracionesController.listarTipos);
 
 // Resumen del día para el correo de las 23:00 a inventarios (lo pide backend-woocommerce).
 router.get("/v1/resumen-dia", IntegracionesController.resumenDia);
+// Acuse: el resumen ya salió con estos traslados de SIESA (no repetirlos mañana).
+router.post("/v1/resumen-dia/avisados", IntegracionesController.resumenDiaAvisados);
 
 export default router;
