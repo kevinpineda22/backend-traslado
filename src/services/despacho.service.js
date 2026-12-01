@@ -7,6 +7,7 @@ import * as ContenedoresService from "./contenedores.service.js";
 import * as ContenedorModel from "../models/Contenedor.model.js";
 import * as RecepcionContenedores from "./recepcionContenedores.service.js";
 import { createError } from "../middleware/errorHandler.js";
+import { enParalelo as enParaleloAcotado, limiteConcurrencia } from "./enParalelo.js";
 import {
   notificarRecoleccionCerrada,
   enviarComparativoAuditoria,
@@ -33,6 +34,18 @@ import { getFlujoPorDestino, esFlujoAbc } from "../config/flujos.js";
 import { fechaHoraLegible } from "../config/tiempo.js";
 import { analitica as calcularAnalitica } from "./analitica.service.js";
 import ExcelJS from "exceljs";
+
+/**
+ * Escrituras de la auto-clasificación en paralelo ACOTADO. Cada una son 3 viajes a la base
+ * (lectura, contenedores, update) y un cierre de lista (o «Terminé mi lista») puede traer cientos de
+ * renglones: una por una era el grueso de la espera. Son filas distintas e independientes. Si una
+ * falla, los workers dejan de tomar más y se relanza el primer error (igual que el bucle secuencial).
+ */
+const CONCURRENCIA_CLASIFICACION = limiteConcurrencia(process.env.CLASIFICACION_CONCURRENCIA);
+
+function enParalelo(lista, tarea, limite = CONCURRENCIA_CLASIFICACION) {
+  return enParaleloAcotado(lista, tarea, limite);
+}
 
 /**
  * Listar despachos con filtros opcionales.
@@ -409,8 +422,8 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
         try {
           // Escrituras del SISTEMA (sin dueño), acotadas a este despacho igual que
           // las de una persona.
-          for (const item of parciales) {
-            await ItemModel.updateCantidadDespachador(
+          await enParalelo(parciales, (item) =>
+            ItemModel.updateCantidadDespachador(
               item.id,
               Number(item.cantidad_despachador),
               false,
@@ -420,8 +433,8 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
               null,
               null,
               id,
-            );
-          }
+            ),
+          );
         } catch (err) {
           console.error(`[despacho] llano ${id}: el surtido parcial no se pudo marcar:`, err.message);
         }
@@ -451,21 +464,21 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
           // Sin dato no se clasifica. El renglón queda sin motivo y lo resuelve una
           // persona, como antes de que existiera esta automatización.
           let sinDato = 0;
+          const porClasificar = [];
           for (const item of pendientes) {
             const s = stock[item.codigo_item];
             if (!s || s.error) {
               sinDato++;
               continue;
             }
-            const disponible = Number(s.disponible ?? 0);
-            if (disponible <= 0) {
-              // Sin stock → Agotado
-              await ItemModel.updateCantidadDespachador(item.id, 0, true, "sin_stock", null, null, null, null, id);
-            } else {
-              // Hay stock pero no se recolectó → Fantasma
-              await ItemModel.updateCantidadDespachador(item.id, 0, false, "inventario_inflado", null, null, null, null, id);
-            }
+            porClasificar.push({ item, agotado: Number(s.disponible ?? 0) <= 0 });
           }
+          // Sin stock → Agotado; hay stock pero no se recolectó → Fantasma.
+          await enParalelo(porClasificar, ({ item, agotado }) =>
+            agotado
+              ? ItemModel.updateCantidadDespachador(item.id, 0, true, "sin_stock", null, null, null, null, id)
+              : ItemModel.updateCantidadDespachador(item.id, 0, false, "inventario_inflado", null, null, null, null, id),
+          );
           if (sinDato > 0) {
             console.error(
               `[despacho] llano ${id}: ${sinDato} faltante(s) SIN clasificar — la consulta ` +

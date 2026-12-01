@@ -1,4 +1,5 @@
 import * as ConfigModel from "../models/Config.model.js";
+import { priorizacionForzada } from "../config/sandbox.js";
 
 /**
  * GET /api/config
@@ -33,7 +34,10 @@ export async function guardar(req, res, next) {
 export async function obtenerPriorizacion(_req, res, next) {
   try {
     // Valor REAL de la BD (no el override local): el admin no debe ver ni re-guardar el forzado.
-    const data = await ConfigModel.leerPriorizacionBD();
+    const config = await ConfigModel.leerPriorizacionBD();
+    // `activa_efectiva` es SOLO lectura (para mostrar): refleja el override local. El PUT la
+    // descarta (el schema la recorta), así que re-guardar la config nunca la persiste.
+    const data = { ...config, activa_efectiva: priorizacionForzada() ? true : config.activa };
     res.json({ ok: true, data });
   } catch (error) {
     next(error);

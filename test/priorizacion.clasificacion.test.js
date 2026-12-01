@@ -322,6 +322,56 @@ test("el cierre automático de la cola pasa por cambiarEstado: el punto registra
   assert.equal(motivoDe("1001"), "sin_stock");
 });
 
+/* ── Latencia del cierre: las escrituras de la auto-clasificación van en paralelo acotado ───── */
+
+async function medirEscriturasEnVuelo() {
+  let enVuelo = 0;
+  let maximo = 0;
+  bd.hooks.antesDe = async (tabla, op) => {
+    if (tabla !== "traslados_items" || op !== "update") return undefined;
+    enVuelo += 1;
+    maximo = Math.max(maximo, enVuelo);
+    await new Promise((r) => setTimeout(r, 5));
+    enVuelo -= 1;
+    return undefined;
+  };
+  return () => maximo;
+}
+
+test("latencia: los faltantes totales se clasifican en paralelo acotado (no uno por uno) y quedan todos marcados", async () => {
+  sembrar({ grupo: null });
+  const codigos = Array.from({ length: 30 }, (_, i) => String(2000 + i));
+  for (const c of codigos) bd.tablas.traslados_items.push(fila(c));
+  stockPorCodigo = Object.fromEntries(codigos.map((c, i) => [c, { disponible: i % 2 === 0 ? 0 : 5 }]));
+  const maximo = await medirEscriturasEnVuelo();
+  await Despacho.cambiarEstado(D, "Pendiente_carga");
+  assert.ok(maximo() > 1, "las escrituras no se solapan: el cierre es secuencial");
+  assert.ok(maximo() <= 8, `demasiada concurrencia contra la base: ${maximo()}`);
+  codigos.forEach((c, i) => assert.equal(motivoDe(c), i % 2 === 0 ? "sin_stock" : "inventario_inflado"));
+});
+
+test("latencia: los surtidos parciales tambien se marcan en paralelo acotado", async () => {
+  sembrar({ grupo: null });
+  const codigos = Array.from({ length: 20 }, (_, i) => String(3000 + i));
+  for (const c of codigos) bd.tablas.traslados_items.push(fila(c, { cantidad_despachador: 4 }));
+  const maximo = await medirEscriturasEnVuelo();
+  await Despacho.cambiarEstado(D, "Pendiente_carga");
+  assert.ok(maximo() > 1 && maximo() <= 8);
+  for (const c of codigos) assert.equal(motivoDe(c), "surtido_parcial");
+});
+
+test("latencia: si una escritura falla se corta la clasificacion y la parte igual avanza (como antes)", async () => {
+  sembrar({ grupo: null });
+  bd.tablas.traslados_items.push(fila("4001"), fila("4002"));
+  stockPorCodigo = { 4001: { disponible: 0 }, 4002: { disponible: 0 } };
+  bd.hooks.antesDe = async (tabla, op) => {
+    if (tabla === "traslados_items" && op === "update") return { error: { message: "boom" } };
+    return undefined;
+  };
+  await Despacho.cambiarEstado(D, "Pendiente_carga");
+  assert.equal(bd.tablas.traslados_despachos[0].estado, "Pendiente_carga");
+});
+
 /* ── Diferido SIESA / manifiesto activo (R4.5) ───────────────────────────── */
 
 test("R4.5: cargarCamion de una parte agrupada sin resolver -> 409 PARTE_SIN_RESOLVER y no crea manifiesto", async () => {

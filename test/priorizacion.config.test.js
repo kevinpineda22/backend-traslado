@@ -177,7 +177,7 @@ test("controlador GET/PUT /config/priorizacion responde { ok, data } y deja la c
 
   const get = res();
   await Controller.obtenerPriorizacion({}, get, assert.fail);
-  assert.deepEqual(get.cuerpo, { ok: true, data: DEFAULTS });
+  assert.deepEqual(get.cuerpo, { ok: true, data: { ...DEFAULTS, activa_efectiva: false } });
 
   const put = res();
   await Controller.guardarPriorizacion({ body: { activa: true, cupoInicial: 80 } }, put, assert.fail);

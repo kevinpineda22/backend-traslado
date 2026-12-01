@@ -102,6 +102,44 @@ test("guardar NO persiste la bandera forzada (se escribe lo de la BD, no el over
   assert.equal(fila.valor.cupoExtra, 11);
 });
 
+async function getPriorizacionHttp() {
+  const { obtenerPriorizacion } = await import("../src/controllers/config.controller.js");
+  let cuerpo;
+  await obtenerPriorizacion({}, { json: (b) => (cuerpo = b) }, (e) => {
+    throw e;
+  });
+  return cuerpo.data;
+}
+
+test("GET /config/priorizacion: con override `activa` sigue CRUDA y `activa_efectiva` es true", async () => {
+  process.env.TRASLADOS_SANDBOX = "true";
+  process.env.TRASLADOS_PRIORIZACION_FORZADA = "true";
+  const d = await getPriorizacionHttp();
+  assert.equal(d.activa, false, "el admin no ve ni re-guarda el valor forzado");
+  assert.equal(d.activa_efectiva, true);
+});
+
+test("GET /config/priorizacion: sin override `activa_efectiva` refleja el valor real", async () => {
+  assert.equal((await getPriorizacionHttp()).activa_efectiva, false);
+  bd.tablas.traslados_config[0].valor.activa = true;
+  const d = await getPriorizacionHttp();
+  assert.equal(d.activa, true);
+  assert.equal(d.activa_efectiva, true);
+});
+
+test("PUT: `activa_efectiva` enviado de vuelta se descarta (el schema lo recorta)", async () => {
+  const { validators } = await import("../src/middleware/validators.js");
+  let body;
+  const req = { body: { cupoExtra: 11, activa_efectiva: true } };
+  await new Promise((resolve) => {
+    validators.configPriorizacion(req, { status: () => ({ json: resolve }) }, () => {
+      body = req.body;
+      resolve();
+    });
+  });
+  assert.equal("activa_efectiva" in body, false);
+});
+
 test("contextoPriorizacion: Llano con override devuelve contexto; Machado sigue null y sin consultas", async () => {
   process.env.TRASLADOS_SANDBOX = "true";
   process.env.TRASLADOS_PRIORIZACION_FORZADA = "true";
