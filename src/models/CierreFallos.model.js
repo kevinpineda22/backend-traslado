@@ -20,7 +20,12 @@ const TABLA = "traslados_cierre_fallos";
 const FUNCION = "traslados_registrar_fallo_cierre";
 const MIGRACION = "049";
 const TTL_AVISO_MS = 10 * 60 * 1000;
-const MOTIVO_POR_DEFECTO = "El cierre de la parte falló.";
+/**
+ * Motivo cuando la RPC recibe un texto en blanco. DEBE ser igual al COALESCE de
+ * `traslados_registrar_fallo_cierre` en sql/049 (que no se edita: puede estar aplicada). El mensaje
+ * para la UI del admin (con el consejo «cerrar parte») es OTRO y vive en priorizacion.service.
+ */
+export const MOTIVO_POR_DEFECTO = "El cierre de la parte falló.";
 const avisados = new Map();
 
 /** SOLO PARA PRUEBAS (no lo usa código de producción): olvida los avisos ya emitidos. */

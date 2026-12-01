@@ -1,5 +1,6 @@
 import { supabase } from "../config/supabase.js";
 import { createError } from "../middleware/errorHandler.js";
+import { esSesionMasReciente } from "../services/sesionReciente.js";
 
 /* =============================================================================
    Cola por usuario de Llano (migración 047): wrappers de las funciones PG.
@@ -45,6 +46,18 @@ export const ERRORES_COLA = {
     "CUPO_DISPONIBLE",
   ],
   TRASLADOS_COLA_VACIA: [409, "No quedan productos en la cola.", "COLA_VACIA"],
+  // 050 (compuerta de cierre): dos 409 distintos a propósito. SIN_RESOLVER = la parte todavía tiene
+  // cola o dueños bloqueantes; ESTADO_CAMBIADO = otro movió la parte (carrera), no se registra.
+  TRASLADOS_PARTE_SIN_RESOLVER: [
+    409,
+    "La parte cambió mientras se cerraba: todavía tiene productos sin resolver.",
+    "PARTE_SIN_RESOLVER",
+  ],
+  TRASLADOS_ESTADO_CAMBIADO: [
+    409,
+    "El despacho cambió de estado o de dueño mientras se cerraba",
+    "ESTADO_CAMBIADO",
+  ],
 };
 
 // 55P03 = lock_not_available: una función con `lock_timeout` esperó de más el lock del grupo
@@ -173,6 +186,29 @@ export function reclamarExtra({ grupoId, usuario, cupoInicial = 120, cupoExtra =
 }
 
 /**
+ * Compuerta de cierre (050): pasa la parte a Pendiente_carga DENTRO del lock del grupo, solo si
+ * sigue En_recoleccion y está resuelta (sin cola ni dueños bloqueantes), y borra su fallo de
+ * cierre en la misma transacción. Devuelve la cabecera de la parte tal como la devuelve el
+ * UPDATE de `updateStatus` (`data.despacho`); una respuesta sin `despacho.id` LANZA.
+ * Devuelve `null` si la 050 no está aplicada (el llamador cae al camino anterior).
+ * Errores: 409 PARTE_SIN_RESOLVER, 409 ESTADO_CAMBIADO, 404 PARTE_NO_EXISTE, 503 COLA_OCUPADA.
+ * Un 42P01 sobre `traslados_cierre_fallos` NO es ausencia de la función: se propaga.
+ * @returns {Promise<object|null>}
+ */
+export async function cerrarParteResuelta({ grupoId, parteId }) {
+  const data = await llamarRpc(
+    "traslados_cerrar_parte_resuelta",
+    { p_grupo: grupoId, p_parte: parteId },
+    {
+      opcional: true,
+      migracion: "050",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho?.id),
+    },
+  );
+  return data ? data.despacho : null;
+}
+
+/**
  * Cierra la sesión activa devolviendo a la cola lo que no se tocó (con intercambio).
  * `motivo`: 'jornada' (el usuario) o 'forzado' (admin, con `forzadoPor`).
  * @returns {Promise<{sesion: object|null, a_cola: number, intercambios: number, conservados: number}>}
@@ -233,8 +269,10 @@ export async function sesionDe(grupoId, usuario) {
     .ilike("usuario", patron);
   if (error) throw new Error(`Error al leer las sesiones del grupo: ${error.message}`);
   const suyas = (data || []).filter((s) => String(s.usuario ?? "").trim().toLowerCase() === buscado);
-  suyas.sort((a, b) => String(b.abierta_at ?? "").localeCompare(String(a.abierta_at ?? "")));
-  return suyas[0] ?? null;
+  // El MISMO orden que `estadoPorUsuario` y la compuerta de cierre (abierta_at; en empate gana la abierta).
+  let ultima = null;
+  for (const s of suyas) if (!ultima || esSesionMasReciente(s, ultima)) ultima = s;
+  return ultima;
 }
 
 /** Lectura paginada: PostgREST corta en 1000 filas por consulta. */

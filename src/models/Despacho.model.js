@@ -273,7 +273,13 @@ export async function create(payload) {
  * Atómico: el UPDATE se ata al estado leído (`.eq("estado", actual.estado)`), así
  * dos cierres concurrentes no pasan los dos — el segundo no matchea y recibe 409.
  */
-export async function updateStatus(id, nuevoEstado, { despachadorId, antes } = {}) {
+export async function updateStatus(id, nuevoEstado, { despachadorId, antes, escribir } = {}) {
+  // `escribir` reemplaza el UPDATE por una escritura que ya valida y escribe en UNA transacción
+  // (la compuerta de cierre de la cola, migración 050): no conoce el candado de dueño. Mezclarlos
+  // sería ignorar `despachadorId` en silencio: es un error de programación, y falla antes de leer.
+  if (escribir && despachadorId) {
+    throw new Error("updateStatus: `escribir` no se puede combinar con `despachadorId` (la compuerta no valida dueño)");
+  }
   const TRANSICIONES = {
     // Borrador = lista en construcción (General y Llano). Su única salida es
     // "Creado" (finalizar el despacho), y la hace `finalizarBorrador`.
@@ -391,6 +397,16 @@ export async function updateStatus(id, nuevoEstado, { despachadorId, antes } = {
     patch.disponible_at = ahora;
     patch.alerta_recoleccion_at = null;
   }
+
+  // Escritura alternativa (compuerta de cierre, 050): corre DESPUÉS de las guardias (`antes`) y de
+  // armar el patch. Una fila devuelta es el resultado (ya quedó escrita, con los mismos campos que
+  // el UPDATE de abajo); `null` = nada que hacer (p. ej. la función no está aplicada): sigue el
+  // UPDATE de siempre. Un error lanzado sale tal cual: el estado no avanzó.
+  if (escribir) {
+    const escrita = await escribir(actual, patch);
+    if (escrita) return escrita;
+  }
+
   let q = supabase
     .from(TABLE)
     .update(patch)

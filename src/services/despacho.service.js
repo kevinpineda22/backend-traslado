@@ -337,8 +337,18 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
   //   · Pendiente_carga: el ALCANCE de la auto-clasificación (R8.1) se calcula acá. Si la config
   //     no se puede leer lanza 503 y la parte NO avanza (fail-closed): clasificar de más pone un
   //     Fantasma a un renglón ajeno.
+  //   · COMPUERTA ATÓMICA (050, spec G2.1): una parte AGRUPADA de Llano con la bandera encendida pasa
+  //     a Pendiente_carga —manual E interno— por `traslados_cerrar_parte_resuelta`, que re-verifica
+  //     bajo el lock del grupo que la parte sigue En_recoleccion y está resuelta, y escribe el estado
+  //     en la misma transacción. Solo cambia el PASO DE ESCRITURA (`escribir` de `updateStatus`): la
+  //     validación de canastillas, la firma, la clasificación y el correo siguen igual y en su orden.
+  //     Si la función no está aplicada devuelve null y se escribe como siempre.
   let alcance = null;
   let limpiaFalloDeCierre = false;
+  let compuerta = false;
+  let porCompuerta = false;
+  // La config de priorización se lee UNA vez por invocación (la guardia, el alcance y la compuerta la comparten).
+  const memo = {};
   const actualizado = await DespachoModel.updateStatus(id, estado, {
     antes: async (actual) => {
       // Reapertura de una parte agrupada (Pendiente_carga -> En_recoleccion): el motivo de un
@@ -349,8 +359,6 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
         Boolean(actual.grupo_id) &&
         ((estado === "En_recoleccion" && actual.estado === "Pendiente_carga") ||
           (estado === "Pendiente_carga" && !interno));
-      // La config de priorización se lee UNA vez por invocación (la guardia y el alcance la comparten).
-      const memo = {};
       if (!interno && (estado === "Pendiente_carga" || estado === "Recolectado") && actual.grupo_id) {
         const { resuelta, motivo } = await Priorizacion.estadoResolucionParte(actual, { memo });
         if (!resuelta) {
@@ -367,9 +375,31 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
       }
       if (estado === "Pendiente_carga") {
         alcance = (await Priorizacion.alcanceDeClasificacion(actual, { memo })) ?? null;
+        // Después del alcance: comparte la config (memo) y una parte suelta / Machado no cuesta nada.
+        compuerta = await Priorizacion.requiereCompuertaDeCierre(actual, { memo });
       }
     },
+    escribir: async (actual) => {
+      if (!compuerta) return null;
+      const fila = await Priorizacion.cerrarParteConCompuerta(actual);
+      porCompuerta = Boolean(fila);
+      return fila;
+    },
   });
+
+  // La compuerta ya escribió. Quien presionó «Terminé mi lista» ENTRE el alcance de arriba y la
+  // compuerta tiene sus renglones sin tocar en una sesión `terminada`: se recalcula el alcance (una
+  // sola lectura de sesiones, la config sale del memo) para que se clasifiquen (spec G2.9). Si la
+  // lectura falla se conserva el alcance previo: tras escribir el estado NUNCA se lanza.
+  if (porCompuerta) {
+    try {
+      alcance = (await Priorizacion.alcanceDeClasificacion(actualizado, { memo })) ?? alcance;
+    } catch (err) {
+      console.warn(
+        `[despacho] ${id}: no se pudo recalcular el alcance de la clasificación tras la compuerta; se usa el previo: ${err.message}`,
+      );
+    }
+  }
 
   // Best-effort y después de la escritura: `limpiarFallo` nunca lanza. Machado / despachos sueltos
   // (sin grupo) no entran: cero consultas extra.

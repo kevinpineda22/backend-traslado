@@ -547,13 +547,22 @@ test("F1: con la tabla LEÍDA sin fila para la parte, un Map viejo NO inventa un
   assert.equal(resoluciones.get(P1).mensaje, "Resuelta: lista para cerrar.");
 });
 
-test("F3: PARTE_SIN_RESOLVER del cierre se loguea a nivel ERROR con el id de la parte y no se registra", async () => {
+test("F3: PARTE_SIN_RESOLVER del cierre es una carrera benigna (G2.7): warn con el id de la parte, no error, y no se registra", async () => {
   simularRegistrar();
   bd.tablas.traslados_items.push(contada(P1, "1"));
   cierreFalla = errorDeCierre("sin resolver", "PARTE_SIN_RESOLVER");
   await Priorizacion.resolverGrupo(GRUPO);
-  assert.ok(errores.some((e) => e.includes(P1) && e.includes("PARTE_SIN_RESOLVER")), errores.join("|"));
+  assert.ok(avisos.some((a) => a.includes(P1) && a.includes("PARTE_SIN_RESOLVER")), avisos.join("|"));
+  assert.equal(errores.length, 0, errores.join("|"));
   assert.equal(llamadasRpc().length, 0);
+  // PARTE_NO_EXISTE (la parte se borró a mitad del cierre) tampoco se registra: solo aviso.
+  avisos.length = 0;
+  cierreFalla = errorDeCierre("La parte no existe.", "PARTE_NO_EXISTE", 404);
+  const r = await Priorizacion.resolverGrupo(GRUPO);
+  assert.deepEqual(r.bloqueadas, []);
+  assert.equal(errores.length, 0);
+  assert.equal(llamadasRpc().length, 0);
+  assert.ok(avisos.some((a) => a.includes(P1) && a.includes("PARTE_NO_EXISTE")), avisos.join("|"));
   // COLA_OCUPADA y las carreras siguen siendo aviso (warn), no error.
   errores.length = 0;
   cierreFalla = errorDeCierre("ocupada", "COLA_OCUPADA", 503);
@@ -602,4 +611,97 @@ test("F6: cerrarGrupo que borra una parte vacía limpia su Map y NO consulta la 
   bd.hooks.antesDe = (tabla, op) => (tabla === TABLA && op === "select" ? { error: errorTabla("42P01") } : undefined);
   const { resoluciones } = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
   assert.equal(resoluciones.get(P2).bloqueo, null);
+});
+
+/* ── S2: arrastres de la revisión de la S1b ──────────────────────────────── */
+
+test("S2: si el INSERT falla de forma transitoria y la tabla se lee SIN fila, el motivo local se sigue mostrando", async () => {
+  bd.tablas.traslados_items.push(contada(P1, "1"));
+  bd.rpcs[RPC] = async () => ({ data: null, error: { code: "55P03", message: "lock timeout al persistir" } });
+  cierreFalla = errorDeCierre("Cerrá la canastilla 3 antes de finalizar.");
+  await Priorizacion.resolverGrupo(GRUPO);
+  assert.equal(filasFallos().length, 0, "nada quedó en la tabla");
+  const { resoluciones } = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
+  assert.equal(resoluciones.get(P1).bloqueo.motivo, "Cerrá la canastilla 3 antes de finalizar.");
+  assert.equal(resoluciones.get(P1).bloqueo.intentos, 1);
+  // Y sigue mostrándose en lecturas siguientes mientras la tabla no tenga la fila.
+  const otra = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
+  assert.equal(otra.resoluciones.get(P1).bloqueo.motivo, "Cerrá la canastilla 3 antes de finalizar.");
+});
+
+test("S2: cuando la tabla SÍ tiene la fila, manda la de la base sobre el motivo local transitorio", async () => {
+  bd.tablas.traslados_items.push(contada(P1, "1"));
+  bd.rpcs[RPC] = async () => ({ data: null, error: { code: "55P03", message: "lock" } });
+  cierreFalla = errorDeCierre("motivo local");
+  await Priorizacion.resolverGrupo(GRUPO);
+  bd.tablas[TABLA] = [{ despacho_id: P1, motivo: "motivo de la base", codigo: "X", intentos: 4, ultima_at: "2026-11-30T10:00:00Z" }];
+  const { resoluciones } = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
+  assert.equal(resoluciones.get(P1).bloqueo.motivo, "motivo de la base");
+  assert.equal(resoluciones.get(P1).bloqueo.intentos, 4);
+});
+
+test("S2: una entrada PERSISTIDA cuya fila ya no está en la tabla se purga del Map (no reaparece si la tabla deja de leerse)", async () => {
+  bd.tablas.traslados_items.push(contada(P1, "1"));
+  simularRegistrar();
+  cierreFalla = errorDeCierre("motivo persistido");
+  await Priorizacion.resolverGrupo(GRUPO);
+  assert.equal(filasFallos().length, 1);
+  // Otra instancia / la compuerta la limpió: la lectura ve la tabla SIN fila.
+  bd.tablas[TABLA] = [];
+  const lectura = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
+  assert.equal(lectura.resoluciones.get(P1).bloqueo, null);
+  // Con la tabla ilegible el Map ya no tiene el motivo viejo.
+  bd.hooks.antesDe = (tabla, op) => (tabla === TABLA && op === "select" ? { error: errorTabla("42P01") } : undefined);
+  const sinTabla = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
+  assert.equal(sinTabla.resoluciones.get(P1).bloqueo, null);
+});
+
+test("S2: si registrar devuelve false (la parte ya no está En_recoleccion) no queda un motivo local huérfano", async () => {
+  bd.tablas.traslados_items.push(contada(P1, "1"));
+  bd.rpcs[RPC] = async () => ({ data: false, error: null });
+  cierreFalla = errorDeCierre("motivo");
+  await Priorizacion.resolverGrupo(GRUPO);
+  bd.hooks.antesDe = (tabla, op) => (tabla === TABLA && op === "select" ? { error: errorTabla("42P01") } : undefined);
+  const { resoluciones } = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
+  assert.equal(resoluciones.get(P1).bloqueo, null);
+});
+
+test("F5: el default de la RPC es el de la 049 (SQL) y el mensaje de UI del servicio es otro, con el consejo", async () => {
+  // Debe coincidir con el COALESCE de traslados_registrar_fallo_cierre en sql/049 (que no se edita).
+  assert.equal(CierreFallos.MOTIVO_POR_DEFECTO, "El cierre de la parte falló.");
+  // Servicio: un error de negocio sin mensaje -> texto de UI (no el de la RPC).
+  bd.tablas.traslados_items.push(contada(P1, "1"));
+  cierreFalla = Object.assign(new Error(""), { statusCode: 409, codigo: "RARO" });
+  bd.hooks.antesDe = (tabla, op) => (tabla === TABLA && op === "select" ? { error: errorTabla("42P01") } : undefined);
+  await Priorizacion.resolverGrupo(GRUPO);
+  const { resoluciones } = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
+  assert.equal(resoluciones.get(P1).bloqueo.motivo, "El cierre de la parte falló. Reintentá con «cerrar parte».");
+  assert.notEqual(resoluciones.get(P1).bloqueo.motivo, CierreFallos.MOTIVO_POR_DEFECTO);
+  // Modelo: motivo en blanco hacia la RPC.
+  let enviado = null;
+  bd.rpcs[RPC] = async (args) => {
+    enviado = args;
+    return { data: true, error: null };
+  };
+  await CierreFallos.registrar(P1, { motivo: "   ", codigo: null });
+  assert.equal(enviado.p_motivo, CierreFallos.MOTIVO_POR_DEFECTO);
+});
+
+test("F1: el motivo local nace persistido:false: una lectura que ocurre ANTES de que aterrice el INSERT no lo purga", async () => {
+  bd.tablas.traslados_items.push(contada(P1, "1"));
+  let lecturaDuranteInsert = null;
+  bd.rpcs[RPC] = async ({ p_despacho, p_motivo, p_codigo }) => {
+    // Otra petición del admin lee mientras el INSERT todavía no está en la tabla.
+    const { resoluciones } = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
+    lecturaDuranteInsert = resoluciones.get(P1).bloqueo;
+    (bd.tablas[TABLA] ||= []).push({ despacho_id: p_despacho, motivo: p_motivo, codigo: p_codigo, intentos: 1, ultima_at: "2026-11-30T10:00:00Z" });
+    return { data: true, error: null };
+  };
+  cierreFalla = errorDeCierre("motivo en vuelo");
+  await Priorizacion.resolverGrupo(GRUPO);
+  assert.equal(lecturaDuranteInsert?.motivo, "motivo en vuelo", "la lectura concurrente todavía ve el motivo local");
+  // Con la fila ya en la tabla manda la base; tras limpiarla, el Map (persistido:true) se purga.
+  bd.tablas[TABLA] = [];
+  const despues = await Priorizacion.resolucionDePartes(GRUPO, bd.tablas.traslados_despachos);
+  assert.equal(despues.resoluciones.get(P1).bloqueo, null);
 });

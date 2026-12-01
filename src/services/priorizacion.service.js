@@ -385,13 +385,17 @@ export function registrarCierreDePartes(fn) {
 }
 
 /**
- * Último fallo del cierre automático por parte (para mostrarlo "bloqueada: motivo" al admin).
+ * Último fallo del cierre por parte (para mostrarlo "bloqueada: motivo" al admin).
  * RESPALDO en memoria del proceso (por instancia): la fuente es la tabla `traslados_cierre_fallos`
  * (049, `CierreFallos.model`), que sobrevive a reinicios y ven todas las instancias. El Map se
  * escribe siempre y se lee solo si la tabla no tiene la parte (o no se puede leer / no existe).
  * Que una parte está lista y sin cerrar se deduce siempre de los datos (En_recoleccion +
  * resuelta), con o sin este mapa.
- * @type {Map<string, {motivo: string, codigo: string|null, intentos: number, ultima_at: string}>}
+ * `persistido: false` = el INSERT en la tabla falló de forma transitoria (la tabla puede leerse y no
+ * tener la fila): mientras la tabla no tenga fila, ese motivo local se sigue mostrando. Con
+ * `persistido: true` la tabla es la fuente y una lectura SIN fila significa "ya se limpió" (otra
+ * instancia, la compuerta): el Map se purga.
+ * @type {Map<string, {motivo: string, codigo: string|null, intentos: number, ultima_at: string, persistido: boolean}>}
  */
 const fallosCierre = new Map();
 
@@ -409,20 +413,33 @@ function esCarreraDeCierre(err) {
   return !err.codigo && /cambió de estado|Transición inválida/i.test(String(err.message || ""));
 }
 
+const MENSAJE_SIN_RESOLVER = "La parte todavía tiene productos sin resolver.";
+
+/**
+ * Motivo que ve el admin cuando el error del cierre no trae mensaje. NO es el default de la RPC
+ * (`CierreFallosModel.MOTIVO_POR_DEFECTO`, igual al de la 049): este lleva el consejo de la UI.
+ */
+const MOTIVO_UI_POR_DEFECTO = "El cierre de la parte falló. Reintentá con «cerrar parte».";
+
 /**
  * Fallos que NO se registran: no son accionables para el admin. Las carreras (otro ya movió la
  * parte), PARTE_SIN_RESOLVER (la parte volvió a tener cola: se resuelve sola) y COLA_OCUPADA
  * (503 por lock_timeout: se reintenta).
  */
 function esFalloNoRegistrable(err) {
-  return esCarreraDeCierre(err) || err?.codigo === "PARTE_SIN_RESOLVER" || err?.codigo === "COLA_OCUPADA";
+  return (
+    esCarreraDeCierre(err) ||
+    err?.codigo === "PARTE_SIN_RESOLVER" ||
+    err?.codigo === "PARTE_NO_EXISTE" || // la parte se borró a mitad del cierre: no hay a quién colgarle el fallo
+    err?.codigo === "COLA_OCUPADA"
+  );
 }
 
 /** Mensaje apto para el admin: los errores de negocio se muestran, los internos no. */
 function motivoDeFallo(err) {
   if (err?.statusCode && err.statusCode < 500) {
     // Nunca en blanco: la tabla exige motivo <> '' y el admin necesita leer algo.
-    return String(err.message ?? "").trim() || "El cierre de la parte falló. Reintentá con «cerrar parte».";
+    return String(err.message ?? "").trim() || MOTIVO_UI_POR_DEFECTO;
   }
   return "El cierre de la parte falló por un error interno. Reintentá con «cerrar parte».";
 }
@@ -435,15 +452,28 @@ async function registrarFallo(parteId, err) {
   const motivo = motivoDeFallo(err);
   const codigo = err?.codigo ?? null;
   const ahora = new Date().toISOString();
-  fallosCierre.set(parteId, {
+  const entrada = {
     motivo,
     codigo,
     intentos: (fallosCierre.get(parteId)?.intentos ?? 0) + 1,
     ultima_at: ahora,
-  });
+    // Nace SIN persistir: una lectura concurrente (resolucionDePartes) que ocurra antes de que el
+    // INSERT aterrice debe seguir viendo este motivo en vez de purgarlo. Pasa a true solo al confirmar.
+    persistido: false,
+  };
+  fallosCierre.set(parteId, entrada);
   try {
-    await CierreFallosModel.registrar(parteId, { motivo, codigo });
+    const guardado = await CierreFallosModel.registrar(parteId, { motivo, codigo });
+    // `false`: la parte ya no está En_recoleccion (se cerró o reabrió mientras tanto): no hay fallo
+    // que mostrar. `null` (049 sin aplicar) deja la entrada: la tabla tampoco se podrá leer.
+    if (guardado === false) {
+      if (fallosCierre.get(parteId) === entrada) fallosCierre.delete(parteId);
+    } else {
+      entrada.persistido = true;
+    }
   } catch (e) {
+    // Fallo TRANSITORIO con la tabla quizá legible: sigue persistido:false y el motivo local se
+    // muestra mientras la tabla no tenga fila (ver `resolucionDePartes`).
     console.warn(`[cola] no se pudo guardar el fallo de cierre de la parte ${parteId}: ${e?.message}`);
   }
 }
@@ -474,7 +504,8 @@ function aBloqueo(f) {
 
 /**
  * Cierra UNA parte ya resuelta por el punto de cierre. Nunca lanza.
- * @returns {Promise<{cerrada: boolean, bloqueo?: {parte_id, motivo, codigo}}>}
+ * @returns {Promise<{cerrada: boolean, bloqueo?: {parte_id, motivo, codigo}, sin_resolver?: boolean}>} `sin_resolver`: la compuerta (050) vio la parte con cola o dueños bloqueantes
+ *   (no es un fallo: se resuelve sola y no se registra)
  */
 async function intentarCerrarParte(parteId) {
   if (!cerrarParteFn) {
@@ -488,8 +519,12 @@ async function intentarCerrarParte(parteId) {
       if (err?.codigo === "PARTE_SIN_RESOLVER") {
         // No debería pasar: se cierra solo una parte ya resuelta. Si ocurre (la compuerta de la 050
         // la vio con cola o dueño bloqueante) hay que poder encontrarlo en el log.
-        console.error(`[cola] la parte ${parteId} se evaluó resuelta pero el cierre dijo PARTE_SIN_RESOLVER: ${err.message}`);
-      } else if (!esCarreraDeCierre(err)) {
+        // Carrera benigna y documentada (G2.7): un liberar / terminar cambió la parte entre la
+        // evaluación y la compuerta. Se resuelve sola: aviso (no error) con el id para rastrearla.
+        console.warn(`[cola] la parte ${parteId} se evaluó resuelta pero la compuerta dijo PARTE_SIN_RESOLVER (carrera): se reevalúa`);
+        return { cerrada: false, sin_resolver: true };
+      }
+      if (!esCarreraDeCierre(err)) {
         console.warn(`[cola] cierre de la parte ${parteId} no completado (${err.codigo}): se reintenta`);
       }
       return { cerrada: false };
@@ -557,8 +592,27 @@ export async function resolverGrupo(grupoId, { partes } = {}) {
     const r = await intentarCerrarParte(parte.id);
     if (r.cerrada) resultado.cerradas.push(parte.id);
     if (r.bloqueo) resultado.bloqueadas.push(r.bloqueo);
+    // La compuerta (050) la vio con cola / dueños bloqueantes (carrera con un liberar): sigue sin resolver.
+    if (r.sin_resolver) {
+      resultado.sin_resolver.push({ parte_id: parte.id, mensaje: await mensajeSinResolver(grupoId, parte.id) });
+    }
   }
   return resultado;
+}
+
+/**
+ * Detalle para el admin de una parte que la compuerta dijo sin resolver: se re-lee UNA vez y se usa
+ * el mensaje normal de la resolución. Si la lectura falla (o ya se ve resuelta: otra carrera) va el
+ * texto neutro; nunca lanza.
+ */
+async function mensajeSinResolver(grupoId, parteId) {
+  try {
+    const { filas, estados } = await leerEstadoDeResolucion(grupoId, [parteId]);
+    const r = Resolucion.calcularResolucion(filas, estados);
+    return r.resuelta ? MENSAJE_SIN_RESOLVER : Resolucion.mensajeResolucion(r);
+  } catch {
+    return MENSAJE_SIN_RESOLVER;
+  }
 }
 
 /** `resolverGrupo` para los endpoints de la cola: un fallo de lectura se informa pero no tumba la respuesta. */
@@ -610,8 +664,20 @@ export async function resolucionDePartes(grupoId, despachos) {
 
   for (const { d, r, cierrePendiente } of calculadas) {
     // La tabla manda cuando se pudo leer: sin fila ahí NO hay bloqueo (un Map viejo de esta
-    // instancia no debe inventarlo). El Map solo sirve si la tabla no se pudo leer (enBase === null).
-    const guardado = enBase ? enBase.get(d.id) : fallosCierre.get(d.id);
+    // instancia no debe inventarlo). El Map solo sirve si la tabla no se pudo leer (enBase === null)
+    // o si el INSERT de esta instancia falló de forma transitoria (`persistido: false`): hasta que
+    // la tabla tenga fila, ese motivo local es lo único que sabemos.
+    let guardado;
+    if (!enBase) {
+      guardado = fallosCierre.get(d.id);
+    } else {
+      guardado = enBase.get(d.id);
+      if (!guardado) {
+        const local = fallosCierre.get(d.id);
+        if (local?.persistido === false) guardado = local;
+        else if (local) fallosCierre.delete(d.id); // la tabla ya no lo tiene: se limpió en otra parte
+      }
+    }
     const bloqueo = cierrePendiente ? aBloqueo(guardado) : null;
     resoluciones.set(d.id, {
       estado: r.estado,
@@ -695,6 +761,36 @@ async function leerCabeceraParte(id) {
     console.error(`[priorizacion] no se pudo leer la parte ${id}: ${err.message}`);
     throw errorNegocio(503, "No se pudo leer la parte. Reintentá en unos segundos.", "RESOLUCION_NO_DISPONIBLE");
   }
+}
+
+/**
+ * ¿El paso a Pendiente_carga de esta parte debe ir por la compuerta atómica de la 050?
+ * Solo una parte AGRUPADA de un flujo con priorización y con la bandera encendida; una parte suelta
+ * (Machado, Llano sin agrupar) o la bandera apagada responden `false` SIN consultas. La config se
+ * lee estricta (503 si no se puede: no se asume "sin compuerta") y se comparte vía `memo`.
+ *
+ * @param {{id: string, grupo_id?: string|null, destino?: string}} actual - fila que `updateStatus` ya leyó
+ * @returns {Promise<boolean>}
+ */
+export async function requiereCompuertaDeCierre(actual, { memo } = {}) {
+  if (!actual?.grupo_id) return false;
+  if (getFlujoPorDestino(String(actual.destino ?? "").trim())?.priorizacion !== true) return false;
+  return Boolean(await contextoEstricto(actual.destino, memo));
+}
+
+/**
+ * Pasa la parte a Pendiente_carga por `traslados_cerrar_parte_resuelta` (050): re-verifica bajo el
+ * lock del grupo que sigue En_recoleccion y está resuelta, escribe el estado y borra su fallo de
+ * cierre en la misma transacción.
+ * Devuelve la cabecera actualizada, o `null` si la función no está aplicada (el llamador sigue con
+ * el UPDATE de siempre). Lanza 409 PARTE_SIN_RESOLVER / ESTADO_CAMBIADO o 503 COLA_OCUPADA.
+ * La compuerta ya borró la fila de fallo; el `limpiarFallo` del llamador es idempotente y corre igual.
+ */
+export async function cerrarParteConCompuerta(actual) {
+  const fila = await ColaModel.cerrarParteResuelta({ grupoId: actual.grupo_id, parteId: actual.id });
+  if (!fila) return null;
+  fallosCierre.delete(actual.id);
+  return fila;
 }
 
 /**

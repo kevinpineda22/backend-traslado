@@ -1,4 +1,5 @@
 import * as DespachoModel from "../models/Despacho.model.js";
+import { esSesionMasReciente } from "./sesionReciente.js";
 
 /* =============================================================================
    Reglas puras de la resolución de una parte (spec R9.2, R9.5 y R8.1). Sin base de datos:
@@ -18,7 +19,8 @@ const normalizar = (s) => String(s ?? "").trim().toLowerCase();
 const ESTADOS_CLASIFICABLES = new Set(["terminada"]);
 
 /** Estados de sesión cuyos renglones sin tocar NO bloquean la resolución de la parte (R9.2). */
-const ESTADOS_NO_BLOQUEANTES = new Set(["terminada", "liberada"]);
+// Exportado: el SQL de la compuerta (050) repite este literal y un test estatico los compara.
+export const ESTADOS_NO_BLOQUEANTES = new Set(["terminada", "liberada"]);
 
 /**
  * `usuario (minúsculas) → estado` con la sesión MÁS RECIENTE de cada uno (un usuario puede
@@ -32,7 +34,7 @@ export function estadoPorUsuario(sesiones) {
     const clave = normalizar(s.usuario);
     if (!clave) continue;
     const previa = ultima.get(clave);
-    if (!previa || String(s.abierta_at ?? "") >= String(previa.abierta_at ?? "")) ultima.set(clave, s);
+    if (!previa || esSesionMasReciente(s, previa)) ultima.set(clave, s);
   }
   return new Map([...ultima].map(([usuario, s]) => [usuario, s.estado]));
 }
