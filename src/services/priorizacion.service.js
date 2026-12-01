@@ -813,7 +813,12 @@ export async function alcanceDeClasificacion(despacho, { memo } = {}) {
   if (!ctx) return null;
   const estados = Resolucion.estadoPorUsuario(await ColaModel.sesionesDelGrupo(despacho.grupo_id));
   const clasificables = Resolucion.usuariosClasificables(estados);
-  return (item) => Resolucion.esDeClasificable(item, clasificables);
+  const activos = Resolucion.usuariosActivos(estados);
+  const alcance = (item) => Resolucion.esDeClasificable(item, clasificables);
+  // Para el surtido parcial (R8.1): se marca todo conteo a medias salvo lo que retiene una sesión
+  // `activa`. Misma lectura de sesiones, sin consultas extra.
+  alcance.sostenidoPorActiva = (item) => Resolucion.esDeActiva(item, activos);
+  return alcance;
 }
 
 /* =============================================================================

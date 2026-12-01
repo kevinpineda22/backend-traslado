@@ -189,14 +189,51 @@ test("R8.1 S2: lo sin dueño nunca se etiqueta (ni 0 sin motivo): queda tal cual
   assert.equal(motivoDe("1002"), null);
 });
 
-test("R8.1: el surtido parcial NO cambia (aplica a lo contado a medias, sea de quien sea)", async () => {
+test("R8.1: el surtido parcial se marca en TODO conteo a medias salvo el que sostiene una sesión ACTIVA", async () => {
+  sembrar();
+  bd.tablas.traslados_grupo_sesiones.push(
+    sesion("ana@x.com", "terminada"),
+    sesion("bea@x.com", "activa"),
+    sesion("cris@x.com", "liberada"),
+  );
+  bd.tablas.traslados_items.push(
+    fila("1001", { cantidad_despachador: 4, asignado_a: "ana@x.com", recolectado_por: "ana@x.com" }), // terminada: SÍ
+    fila("1002", { cantidad_despachador: 4, asignado_a: "bea@x.com", recolectado_por: "bea@x.com" }), // activa: NO
+    fila("1003", { cantidad_despachador: 4, asignado_a: "cris@x.com", recolectado_por: "cris@x.com" }), // liberada (conservado): SÍ
+    fila("1004", { cantidad_despachador: 4, asignado_a: null, recolectado_por: "ana@x.com" }), // legado sin asignado_a: SÍ
+  );
+  // «Cerrar parte» del admin (interno): no pasa por la guardia de resolución.
+  await Despacho.cambiarEstado(D, "Pendiente_carga", null, null, INTERNO);
+  assert.equal(motivoDe("1001"), "surtido_parcial", "terminada");
+  assert.equal(motivoDe("1002"), null, "lo que sostiene una sesión activa no se clasifica");
+  assert.equal(motivoDe("1003"), "surtido_parcial", "sesión liberada: el conteo parcial se conserva y se marca");
+  assert.equal(motivoDe("1004"), "surtido_parcial", "legado asignado_a NULL + recolectado_por");
+  assert.equal(bd.tablas.traslados_despachos[0].estado, "Pendiente_carga");
+});
+
+test("R8.1: con la bandera APAGADA el surtido parcial sigue sin alcance (como antes)", async () => {
+  configPriorizacion = { ...configPriorizacion, activa: false };
   sembrar();
   bd.tablas.traslados_grupo_sesiones.push(sesion("bea@x.com", "activa"));
   bd.tablas.traslados_items.push(
     fila("1001", { cantidad_despachador: 4, asignado_a: "bea@x.com", recolectado_por: "bea@x.com" }),
+    fila("1002", { cantidad_despachador: 4, asignado_a: null, recolectado_por: "bea@x.com" }),
   );
   await Despacho.cambiarEstado(D, "Pendiente_carga");
   assert.equal(motivoDe("1001"), "surtido_parcial");
+  assert.equal(motivoDe("1002"), "surtido_parcial");
+});
+
+test("R8.1: despacho suelto y Machado clasifican el surtido parcial como siempre, sin consultar sesiones", async () => {
+  sembrar({ grupo: null });
+  bd.tablas.traslados_items.push(
+    fila("1001", { cantidad_despachador: 4, asignado_a: "bea@x.com", recolectado_por: "bea@x.com" }),
+  );
+  bd.log.length = 0;
+  await Despacho.cambiarEstado(D, "Pendiente_carga");
+  assert.equal(motivoDe("1001"), "surtido_parcial");
+  assert.equal(bd.log.some((l) => l.tabla === "traslados_grupo_sesiones"), false);
+  assert.equal(lecturasConfig, 0);
 });
 
 test("R8.2 S4: con la bandera APAGADA una parte agrupada clasifica todo lo sin tocar como antes", async () => {

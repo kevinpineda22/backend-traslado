@@ -471,8 +471,13 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
         //
         // Va en SU PROPIO try y ANTES de los pendientes: un fallo al decidir o clasificar los
         // pendientes (alcance, stock) nunca debe dejar los parciales sin su motivo.
+        //
+        // Con el ALCANCE de la cola (R8.1) lo único que se protege es lo contado a medias que sostiene
+        // una sesión ACTIVA (su dueño sigue trabajando). Todo otro conteo parcial (terminada, liberada,
+        // legado sin asignado_a) es un hecho y se marca. `alcance` null = como siempre.
         const parciales = (despacho.traslados_items || []).filter((it) => {
           if (it.motivo || it.agotado) return false;
+          if (alcance?.sostenidoPorActiva?.(it)) return false;
           const recogido = Number(it.cantidad_despachador);
           const pedido = Number(it.cantidad_admin) || 0;
           return recogido > 0 && pedido > 0 && recogido < pedido;

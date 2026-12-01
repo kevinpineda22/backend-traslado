@@ -542,3 +542,106 @@ test("la marca va por id de fila (todas las filas del ítem), no por código", a
   const marca = calls.itemUpdates.find((u) => u.patch.siesa_omitido === true);
   assert.deepEqual([...marca.ids].sort(), ["i1", "i1b"]);
 });
+
+/* ─── Rechazo por (ítem, unidad): solo se excluyen las filas de ESA unidad ─── */
+
+/** Rechaza el movimiento del plano que sea de (codigo, unidad), reportando su unidad en f_valor. */
+function unidadMala(codigo, unidad) {
+  return (payload) => {
+    const i = payload.Movimientos.findIndex((m) => m.ITEM === codigo && m.UNIDAD_MEDIDA === unidad);
+    return i < 0 ? null : [{ ...e470(lineaDe(i + 1)), f_valor: unidad }];
+  };
+}
+
+/** Cinco ítems en UND y el 000001 también en KL (dos renglones, dos movimientos). */
+const conDosUnidades = () => [...items(5), { ...items(1)[0], id: "i1k", unidad_medida: "KL" }];
+
+test("UNIDAD: SIESA rechaza una sola unidad de dos -> solo se excluyen las filas de esa unidad", async () => {
+  row.traslados_items = conDosUnidades();
+  impl.rechazar = unidadMala(cod(1), "KL");
+
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "enviado");
+  assert.equal(calls.salida, 2);
+  const marca = calls.itemUpdates.find((u) => u.patch.siesa_omitido === true);
+  assert.deepEqual(marca.ids, ["i1k"], "solo la fila en KL");
+  assert.equal(row.traslados_items.find((x) => x.id === "i1").siesa_omitido, undefined, "la fila en UND sigue yendo");
+  assert.equal(row.traslados_items.find((x) => x.id === "i1k").siesa_omitido_auto, true);
+  // La unidad rechazada queda en el motivo de la fila y en la constancia del historial.
+  assert.match(row.traslados_items.find((x) => x.id === "i1k").siesa_omitido_motivo, /\(unidad KL\)$/);
+  assert.equal(ultimoLog().omitidos.length, 1);
+  assert.deepEqual(ultimoLog().omitidos[0].unidades, ["KL"]);
+  assert.match(ultimoLog().omitidos[0].motivo, /\(unidad KL\)$/);
+  // El reenvío conserva el movimiento 000001 en UND y quita solo el de KL; la entrada queda alineada.
+  assert.deepEqual(calls.enviados[1], [1, 2, 3, 4, 5].map(cod));
+  assert.deepEqual(calls.entradas[0], calls.enviados[1]);
+});
+
+test("UNIDAD: la unidad en UND rechazada excluye la fila UND y deja la de KL", async () => {
+  row.traslados_items = conDosUnidades();
+  impl.rechazar = unidadMala(cod(1), "UND");
+
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "enviado");
+  const marca = calls.itemUpdates.find((u) => u.patch.siesa_omitido === true);
+  assert.deepEqual(marca.ids, ["i1"]);
+  assert.equal(row.traslados_items.find((x) => x.id === "i1k").siesa_omitido, undefined);
+});
+
+test("UNIDAD: si no se puede determinar la unidad se excluye el código ENTERO (conservador, como hoy)", async () => {
+  row.traslados_items = conDosUnidades();
+  impl.rechazar = (payload) => {
+    const i = payload.Movimientos.findIndex((m) => m.ITEM === cod(1) && m.UNIDAD_MEDIDA === "KL");
+    if (i < 0) return null;
+    payload.Movimientos[i].UNIDAD_MEDIDA = ""; // el plano no dice la unidad del movimiento señalado
+    return [{ ...e470(lineaDe(i + 1)), f_valor: "" }];
+  };
+
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "enviado");
+  const marca = calls.itemUpdates.find((u) => u.patch.siesa_omitido === true);
+  assert.deepEqual([...marca.ids].sort(), ["i1", "i1k"]);
+});
+
+test("UNIDAD: ítem de una sola unidad = igual que siempre (todas las filas del código)", async () => {
+  row.traslados_items = [...items(5), { ...items(1)[0], id: "i1b" }]; // mismo código, misma unidad (UND)
+  impl.rechazar = unidadMala(cod(1), "UND");
+
+  await enviarRequisicion("D1");
+
+  const marca = calls.itemUpdates.find((u) => u.patch.siesa_omitido === true);
+  assert.deepEqual([...marca.ids].sort(), ["i1", "i1b"]);
+});
+
+test("UNIDAD: un ítem con las dos unidades rechazadas en pasadas distintas se excluye entero", async () => {
+  row.traslados_items = [...conDosUnidades(), ...items(15).slice(5)]; // 15 códigos: tope 3
+  impl.rechazar = (payload, n) =>
+    n === 1 ? unidadMala(cod(1), "KL")(payload) : unidadMala(cod(1), "UND")(payload);
+
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "enviado");
+  assert.ok(["i1", "i1k"].every((id) => row.traslados_items.find((x) => x.id === id).siesa_omitido_auto));
+  // Dos pasadas del mismo código = UNA sola entrada en la constancia, con las unidades juntadas.
+  const entradas = ultimoLog().omitidos.filter((o) => o.codigo_item === cod(1));
+  assert.equal(entradas.length, 1);
+  assert.deepEqual(entradas[0].unidades, ["KL", "UND"]);
+});
+
+test("UNIDAD: la reversión deshace solo las filas que ESTE intento marcó (la unidad excluida)", async () => {
+  row.traslados_items = conDosUnidades();
+  // 1.ª ronda: rechaza la unidad KL; 2.ª: otro código (movimiento 2).
+  impl.rechazar = (payload, n) =>
+    n === 1 ? unidadMala(cod(1), "KL")(payload) : [e470(4, "Movto Inventario: Motivo no existe.")];
+  // Con 5 códigos el tope es 1: la 2.ª ronda lo excede y el intento falla.
+
+  const r = await enviarRequisicion("D1");
+
+  assert.equal(r.estado, "pendiente");
+  assert.ok(row.traslados_items.every((x) => !x.siesa_omitido && !x.siesa_omitido_auto), "todo revertido");
+  const rev = calls.itemUpdates.find((u) => u.patch.siesa_omitido === false);
+  assert.deepEqual(rev.ids, ["i1k"], "la reversión toca exactamente la fila excluida");
+});

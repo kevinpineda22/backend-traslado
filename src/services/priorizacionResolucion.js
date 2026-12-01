@@ -96,6 +96,16 @@ export function usuariosClasificables(estados) {
   return new Set([...estados].filter(([, e]) => ESTADOS_CLASIFICABLES.has(e)).map(([u]) => u));
 }
 
+/** Usuarios (minúsculas) con la sesión más reciente `activa`: lo que retienen sigue en sus manos (R8.1). */
+export function usuariosActivos(estados) {
+  return new Set([...estados].filter(([, e]) => e === "activa").map(([u]) => u));
+}
+
+/** ¿El renglón lo retiene alguien de `activos`? Sin dueño (legado) o con otro dueño: no. */
+export function esDeActiva(item, activos) {
+  return Boolean(item.asignado_a) && activos.has(normalizar(item.asignado_a));
+}
+
 /** ¿El renglón pertenece a alguien de `clasificables`? Sin dueño o con otro dueño: no. */
 export function esDeClasificable(item, clasificables) {
   return Boolean(item.asignado_a) && clasificables.has(normalizar(item.asignado_a));

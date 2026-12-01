@@ -437,6 +437,16 @@ async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo,
     .update(updatePayload)
     .eq("id", itemId)
     .eq("despacho_id", item.despacho_id);
+  // Atada también a la unidad y al factor leídos: el multiplicador `k` y el tope `pedido` salen de
+  // ellos. Si `pasarRenglonAUnd` (044) convirtió el renglón entre la lectura y esta escritura, no
+  // matchea, se relee y se recalcula con la unidad nueva (si no, se escribiría el conteo viejo
+  // sobre un renglón ya convertido). `factor` puede ser NULL: ahí hace falta `.is`, no `.eq`.
+  escritura = item.unidad_medida == null
+    ? escritura.is("unidad_medida", null)
+    : escritura.eq("unidad_medida", item.unidad_medida);
+  escritura = item.factor == null
+    ? escritura.is("factor", null)
+    : escritura.eq("factor", item.factor);
   if (recolectadoPor) {
     escritura =
       item.recolectado_por == null

@@ -57,7 +57,7 @@ test("el caso real: línea 3 = primer movimiento = primer ítem", () => {
   const payload = armarSalida(despachoCon(4));
   const r = detectarItemsRechazados([e470(3)], payload);
   assert.deepEqual(r, [
-    { codigo: "000001", linea: 3, motivo: "Movto Inventario: La unidad de medida en el registro no existe." },
+    { codigo: "000001", unidad: "UND", linea: 3, motivo: "Movto Inventario: La unidad de medida en el registro no existe." },
   ]);
 });
 
@@ -188,4 +188,58 @@ test("CANARIO: avisa por consola si el movimiento mapeado no es el primero", () 
   } finally {
     warn.mock.restore();
   }
+});
+
+/* ─── Rechazo por (ítem, unidad): producción consolida los movimientos por ese par ─── */
+
+/** Un despacho donde el ítem 000001 viaja en DOS unidades de SIESA (UND y KL): dos movimientos. */
+function despachoDosUnidades() {
+  const d = despachoCon(3);
+  d.traslados_items.push(item(1, { id: "i1k", unidad_medida: "KL" }));
+  return d;
+}
+
+test("UNIDAD: el rechazo trae la unidad del movimiento señalado (no solo el código)", () => {
+  const payload = armarSalida(despachoDosUnidades());
+  // movimientos: 1 = 000001 UND, 2 = 000002, 3 = 000003, 4 = 000001 KL
+  assert.equal(payload.Movimientos.length, 4);
+  const kl = detectarItemsRechazados([{ ...e470(6), f_valor: "KL" }], payload);
+  assert.deepEqual(kl.map((r) => [r.codigo, r.unidad]), [["000001", "KL"]]);
+  const und = detectarItemsRechazados([e470(3)], payload);
+  assert.deepEqual(und.map((r) => [r.codigo, r.unidad]), [["000001", "UND"]]);
+});
+
+test("UNIDAD: las dos unidades del mismo código rechazadas a la vez son DOS rechazos", () => {
+  const payload = armarSalida(despachoDosUnidades());
+  const r = detectarItemsRechazados([e470(3), { ...e470(6), f_valor: "KL" }], payload);
+  assert.deepEqual(r.map((x) => [x.codigo, x.unidad]), [["000001", "UND"], ["000001", "KL"]]);
+});
+
+test("UNIDAD: movimiento sin unidad en el plano -> unidad null (se excluye el código entero)", () => {
+  const payload = armarSalida(despachoDosUnidades());
+  payload.Movimientos[3].UNIDAD_MEDIDA = "";
+  const r = detectarItemsRechazados([{ ...e470(6), f_valor: "" }], payload);
+  assert.deepEqual(r.map((x) => [x.codigo, x.unidad]), [["000001", null]]);
+});
+
+test("UNIDAD: si una unidad es desconocida, el código entero manda (no quedan dos rechazos del mismo código)", () => {
+  const payload = armarSalida(despachoDosUnidades());
+  payload.Movimientos[3].UNIDAD_MEDIDA = "";
+  const r = detectarItemsRechazados([e470(3), { ...e470(6), f_valor: "" }], payload);
+  assert.deepEqual(r.map((x) => [x.codigo, x.unidad]), [["000001", null]]);
+});
+
+test("UNIDAD evaluarOmision: una unidad de dos NO vacía el despacho ni cuenta como código nuevo", () => {
+  const d = despachoCon(1);
+  d.traslados_items.push(item(1, { id: "i1k", unidad_medida: "KL" }));
+  assert.equal(evaluarOmision(d, ["000001"]).razon, "vacio", "el código entero sí lo vaciaría");
+  assert.equal(evaluarOmision(d, [{ codigo: "000001", unidad: "KL" }]).ok, true);
+  assert.equal(evaluarOmision(d, [{ codigo: "000001", unidad: "UND" }]).ok, true);
+  assert.equal(evaluarOmision(d, [{ codigo: "000001", unidad: null }]).razon, "vacio");
+  assert.equal(evaluarOmision(d, [{ codigo: "000001", unidad: "P6" }]).razon, "inconsistente", "no hay filas en esa unidad");
+  assert.equal(
+    evaluarOmision(d, [{ codigo: "000001", unidad: "KL" }, { codigo: "000001", unidad: "UND" }]).razon,
+    "vacio",
+    "las dos unidades juntas dejan el documento sin ítems",
+  );
 });

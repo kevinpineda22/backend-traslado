@@ -19,6 +19,7 @@ import {
   evaluarOmision,
   MAX_RONDAS_OMISION,
 } from "./siesaItemRechazo.service.js";
+import { unidadSiesa } from "./siesaUnidad.js";
 import {
   buscarSalida,
   buscarEntrada,
@@ -333,9 +334,19 @@ async function omitirItemsAuto(despacho, rechazados) {
 
   for (const r of rechazados) {
     const codigo = r.codigo;
-    const motivo = `SIESA rechazó el ítem ${codigo} (línea ${r.linea} del plano): ${r.motivo}`.slice(0, 500);
+    // La unidad rechazada (si se conoce) va al final y se conserva aunque el texto de SIESA se recorte.
+    const sufijoUnidad = r.unidad != null ? ` (unidad ${r.unidad})` : "";
+    const motivo =
+      `SIESA rechazó el ítem ${codigo} (línea ${r.linea} del plano): ${r.motivo}`.slice(0, 500 - sufijoUnidad.length) +
+      sufijoUnidad;
+    // Solo las filas de la unidad que SIESA rechazó (el plano consolida por (ítem, unidad SIESA)):
+    // excluir el código entero sacaría del documento una unidad que SIESA no objetó. Sin unidad
+    // determinada (`null`) se excluye el código entero, como siempre.
     const filas = (despacho.traslados_items || []).filter(
-      (it) => String(it.codigo_item ?? "").trim() === codigo && !it.siesa_omitido,
+      (it) =>
+        String(it.codigo_item ?? "").trim() === codigo &&
+        !it.siesa_omitido &&
+        (r.unidad == null || unidadSiesa(it) === r.unidad),
     );
     const ids = filas.map((it) => it.id);
     if (!ids.length) throw new Error(`el ítem ${codigo} no tiene filas por excluir`);
@@ -370,7 +381,19 @@ async function omitirItemsAuto(despacho, rechazados) {
         siesa_omitido_motivo: motivo,
       });
     }
-    e.lista.push({ codigo_item: codigo, descripcion: filas[0]?.descripcion ?? null, motivo });
+    // Un mismo código puede rechazarse en dos pasadas (una por unidad): una sola entrada, con las
+    // unidades juntadas. La reversión va por id de fila (`e.ids`) y no depende de esta lista.
+    const previa = e.lista.find((x) => x.codigo_item === codigo);
+    if (previa) {
+      if (r.unidad != null && !previa.unidades.includes(r.unidad)) previa.unidades.push(r.unidad);
+    } else {
+      e.lista.push({
+        codigo_item: codigo,
+        descripcion: filas[0]?.descripcion ?? null,
+        motivo,
+        unidades: r.unidad != null ? [r.unidad] : [],
+      });
+    }
   }
 }
 
@@ -529,8 +552,8 @@ async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste:
         ? detectarItemsRechazados(err.siesaData, err.payload)
         : null;
     if (rechazados) {
-      const codigos = rechazados.map((r) => r.codigo);
-      const veredicto = evaluarOmision(despacho, codigos);
+      const codigos = rechazados.map((r) => (r.unidad ? `${r.codigo} (${r.unidad})` : r.codigo));
+      const veredicto = evaluarOmision(despacho, rechazados);
       // El lock del despacho dura 120 s y cada POST puede tardar hasta 60 s, y el
       // lock no se renueva: pasado el límite no se abre otra ronda, para no seguir
       // escribiendo al ERP con el lock vencido (otra instancia podría haberlo tomado).
