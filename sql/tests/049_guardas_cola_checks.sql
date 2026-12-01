@@ -9,17 +9,26 @@
 -- transacción y compara. Nada se confirma: empieza con BEGIN, termina con ROLLBACK y el
 -- último bloque lanza SIEMPRE un error controlado "049_guardas_cola_checks RESULTADO: ...".
 --
--- QUÉ CUBRE (parte S1a: traslados_reclamar_extra; la S1b agrega su parte al final)
+-- QUÉ CUBRE (S1a: traslados_reclamar_extra; S1b: traslados_cierre_fallos, punto 8)
 --   1. Errores de entrada: grupo NULL, usuario vacío, grupo inexistente, grupo cerrado.
 --   2. CUPO_DISPONIBLE y COLA_VACIA (con sesión activa) no tocan el cupo ni asignan nada.
 --   3. +40 concedido: suma exactamente 40 (nunca 80 con un segundo pedido).
 --   4. Sin sesión activa (G1.5): se comporta como traslados_reclamar de la 047.
 --   5. F1: un +40 que no asigna nada lanza COLA_VACIA y el cupo NO queda sumado.
+--      F1a solo prueba la guarda con cupo extra 0 (el cupo no se mueve de todos modos): NO
+--      demuestra el rollback. La PRUEBA del rollback es F1b: con cupo extra 40, la 047 SUMA el
+--      cupo y recién después el envoltorio lanza COLA_VACIA; que el cupo siga en 5 prueba que
+--      el RAISE deshizo ese UPDATE.
 --      F2: sin sesión y cola vacía = 047; usuario que terminó -> SESION_TERMINADA.
 --   6. PARIDAD con `analizarCola` (JS): cada fixture de test/fixtures/priorizacionParidad.js
 --      (C01..C14) se replica ACÁ con el mismo id y se comparan los CONTEOS
 --      'pendientes/restantes' de traslados_cola_conteo contra los literales del fixture.
 --   7. Permisos y definición (SECURITY DEFINER, search_path, lock_timeout).
+--   8. S1b: traslados_registrar_fallo_cierre inserta con intentos=1 y suma en cada repetición
+--      (primera_at fija), devuelve false sin escribir si la parte no está En_recoleccion, la
+--      fila se borra en cascada con la parte, CHECK de motivo/intentos, RLS activa sin policies
+--      y sin privilegios para anon/authenticated. Solo escribe en la tabla NUEVA (y borra una
+--      parte de prueba para la cascada): todo dentro de la transacción que termina en ROLLBACK.
 --
 -- LÍMITE: una sola sesión no prueba la CONCURRENCIA real (los locks de transacción son
 -- re-entrantes). La prueba de dos pestañas está en el plan (S1a-13): pestaña A hace
@@ -212,22 +221,26 @@ END $$;
 DO $$
 DECLARE g uuid; p uuid; r_extra jsonb; r_047 jsonb; g2 uuid;
 BEGIN
-  -- F1a: Ana contó todo; hay cola libre, pero con cupo extra 0 el +40 no asignaría nada.
+  -- F1a: Ana contó todo; hay cola libre, pero con cupo extra 0 el +40 no asignaría nada. OJO: con
+  -- cupo extra 0 el cupo no se mueve aunque NO hubiera rollback, así que esto prueba la guarda
+  -- (nuevas_unidades = 0 -> COLA_VACIA), no el rollback: ese lo prueba F1b.
   g := pg_temp.mk_grupo('F1A'); p := pg_temp.mk_parte('p_f1a', g);
   PERFORM pg_temp.mk_item(p, 'A'); PERFORM pg_temp.mk_item(p, 'B'); PERFORM pg_temp.mk_item(p, 'C');
   PERFORM traslados_reclamar(g, 'ana', 2, 40, false);
   UPDATE traslados_items SET cantidad_despachador = 1 WHERE despacho_id = p AND asignado_a = 'ana';
-  PERFORM pg_temp.chk('F1 +40 que no asigna nada (cupo extra 0) -> COLA_VACIA', pg_temp.veredicto(g, 'ana', 2, 0) = 'COLA_VACIA');
-  PERFORM pg_temp.chk('F1 el cupo NO queda sumado tras el rechazo', pg_temp.cupo(g, 'ana') = 2);
+  PERFORM pg_temp.chk('F1a +40 que no asigna nada (cupo extra 0) -> COLA_VACIA', pg_temp.veredicto(g, 'ana', 2, 0) = 'COLA_VACIA');
+  PERFORM pg_temp.chk('F1a el cupo sigue igual tras el rechazo (no prueba el rollback: ver F1b)', pg_temp.cupo(g, 'ana') = 2);
 
-  -- F1b: una fila con asignado_a '' cuenta como cola en el conteo pero la 047 no la asigna.
+  -- F1b (PRUEBA del rollback): una fila con asignado_a '' cuenta como cola en el conteo pero la 047
+  -- no la asigna. Con cupo extra 40 la 047 SUMA el cupo (5 -> 45) y no asigna nada; el envoltorio
+  -- lanza COLA_VACIA y la transacción deshace esa suma: el cupo vuelve a 5.
   g := pg_temp.mk_grupo('F1B'); p := pg_temp.mk_parte('p_f1b', g);
   PERFORM pg_temp.mk_item(p, 'A');
   PERFORM traslados_reclamar(g, 'ana', 5, 40, false);
   UPDATE traslados_items SET cantidad_despachador = 1 WHERE despacho_id = p AND asignado_a = 'ana';
   PERFORM pg_temp.mk_item(p, 'Z', 'UND', '');
-  PERFORM pg_temp.chk('F1 fila con asignado_a vacío (la 047 no la asigna) -> COLA_VACIA', pg_temp.veredicto(g, 'ana') = 'COLA_VACIA');
-  PERFORM pg_temp.chk('F1 con fila vacía el cupo tampoco queda sumado', pg_temp.cupo(g, 'ana') = 5);
+  PERFORM pg_temp.chk('F1b fila con asignado_a vacío (la 047 no la asigna) -> COLA_VACIA', pg_temp.veredicto(g, 'ana') = 'COLA_VACIA');
+  PERFORM pg_temp.chk('F1b ROLLBACK: con cupo extra 40 el cupo vuelve a 5 (la suma de la 047 se deshizo)', pg_temp.cupo(g, 'ana') = 5);
 
   -- F2a: sin sesión y cola vacía -> exactamente lo que hace traslados_reclamar (047).
   g := pg_temp.mk_grupo('F2A'); PERFORM pg_temp.mk_parte('p_f2a', g);
@@ -378,8 +391,104 @@ BEGIN
       WHERE n.nspname = 'public' AND p.proname = 'traslados_reclamar') = 1);
 END $$;
 
--- ─── PARTE S1b (traslados_cierre_fallos / traslados_registrar_fallo_cierre) ─
--- Se agrega en la S1b, antes del bloque de resultado.
+-- ─── 8. S1b: traslados_cierre_fallos / traslados_registrar_fallo_cierre ─────
+-- Solo toca la tabla NUEVA con filas de prueba (y borra una parte de prueba para la cascada).
+
+DO $$
+DECLARE
+  g uuid; p uuid; p_creado uuid; p_pend uuid; p_vacio uuid; p_chk uuid; p_cas uuid;
+  r boolean; primera timestamptz; f text; d text;
+BEGIN
+  g := pg_temp.mk_grupo('FAL');
+  PERFORM pg_temp.chk('S1b tabla existe con RLS activa y sin policies',
+    COALESCE((SELECT c.relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = 'public' AND c.relname = 'traslados_cierre_fallos'), false)
+    AND NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'public' AND tablename = 'traslados_cierre_fallos'));
+  PERFORM pg_temp.chk('S1b anon/authenticated sin privilegios sobre la tabla',
+    NOT has_table_privilege('anon', 'traslados_cierre_fallos', 'SELECT,INSERT,UPDATE,DELETE')
+    AND NOT has_table_privilege('authenticated', 'traslados_cierre_fallos', 'SELECT,INSERT,UPDATE,DELETE'));
+  -- service_role: cada privilegio por separado (la concesión es SELECT, INSERT, UPDATE, DELETE).
+  PERFORM pg_temp.chk('S1b service_role SELECT', has_table_privilege('service_role', 'traslados_cierre_fallos', 'SELECT'));
+  PERFORM pg_temp.chk('S1b service_role INSERT', has_table_privilege('service_role', 'traslados_cierre_fallos', 'INSERT'));
+  PERFORM pg_temp.chk('S1b service_role UPDATE', has_table_privilege('service_role', 'traslados_cierre_fallos', 'UPDATE'));
+  PERFORM pg_temp.chk('S1b service_role DELETE', has_table_privilege('service_role', 'traslados_cierre_fallos', 'DELETE'));
+
+  -- Primer fallo: inserta con intentos = 1.
+  p := pg_temp.mk_parte('p_fal', g);
+  r := traslados_registrar_fallo_cierre(p, 'Cerrá la canastilla 3', 'CONTENEDORES_ABIERTOS');
+  PERFORM pg_temp.chk('S1b registrar inserta intentos=1 (y devuelve true)',
+    r IS TRUE AND (SELECT intentos FROM traslados_cierre_fallos WHERE despacho_id = p) = 1
+    AND (SELECT motivo FROM traslados_cierre_fallos WHERE despacho_id = p) = 'Cerrá la canastilla 3'
+    AND (SELECT codigo FROM traslados_cierre_fallos WHERE despacho_id = p) = 'CONTENEDORES_ABIERTOS');
+  primera := (SELECT primera_at FROM traslados_cierre_fallos WHERE despacho_id = p);
+
+  -- Segundo y tercer fallo: suman intentos y refrescan motivo / código / ultima_at.
+  r := traslados_registrar_fallo_cierre(p, 'Otro motivo', 'OTRO');
+  PERFORM pg_temp.chk('S1b registrar repetido suma intentos y refresca motivo/código/ultima_at',
+    r IS TRUE AND (SELECT intentos FROM traslados_cierre_fallos WHERE despacho_id = p) = 2
+    AND (SELECT motivo FROM traslados_cierre_fallos WHERE despacho_id = p) = 'Otro motivo'
+    AND (SELECT codigo FROM traslados_cierre_fallos WHERE despacho_id = p) = 'OTRO'
+    AND (SELECT ultima_at FROM traslados_cierre_fallos WHERE despacho_id = p) > primera);
+  r := traslados_registrar_fallo_cierre(p, 'Tercero', NULL);
+  PERFORM pg_temp.chk('S1b registrar repetido sin código: intentos=3 y código NULL',
+    r IS TRUE AND (SELECT intentos FROM traslados_cierre_fallos WHERE despacho_id = p) = 3
+    AND (SELECT codigo FROM traslados_cierre_fallos WHERE despacho_id = p) IS NULL);
+  PERFORM pg_temp.chk('S1b primera_at no cambia entre intentos',
+    (SELECT primera_at FROM traslados_cierre_fallos WHERE despacho_id = p) = primera);
+  PERFORM pg_temp.chk('S1b una sola fila por parte',
+    (SELECT COUNT(*) FROM traslados_cierre_fallos WHERE despacho_id = p) = 1);
+
+  -- Fuera de En_recoleccion (o inexistente / NULL): false y no escribe nada.
+  p_creado := pg_temp.mk_parte('p_fal_creado', pg_temp.mk_grupo('FALC'), 'Creado');
+  p_pend := pg_temp.mk_parte('p_fal_pend', pg_temp.mk_grupo('FALP'), 'Pendiente_carga');
+  PERFORM pg_temp.chk('S1b registrar devuelve false y no escribe si la parte no está En_recoleccion',
+    traslados_registrar_fallo_cierre(p_creado, 'x', NULL) IS FALSE
+    AND traslados_registrar_fallo_cierre(p_pend, 'x', NULL) IS FALSE
+    AND traslados_registrar_fallo_cierre('00000000-0000-4000-8000-0000000000bb', 'x', NULL) IS FALSE
+    AND traslados_registrar_fallo_cierre(NULL, 'x', NULL) IS FALSE
+    AND NOT EXISTS (SELECT 1 FROM traslados_cierre_fallos WHERE despacho_id IN (p_creado, p_pend)));
+
+  -- Un motivo vacío o en blanco no rompe el CHECK (motivo <> ''): se guarda un texto por defecto.
+  p_vacio := pg_temp.mk_parte('p_fal_vacio', pg_temp.mk_grupo('FALV'));
+  PERFORM pg_temp.chk('S1b motivo vacío o en blanco se guarda con un texto por defecto (no rompe el CHECK)',
+    traslados_registrar_fallo_cierre(p_vacio, '   ', NULL) IS TRUE
+    AND (SELECT motivo FROM traslados_cierre_fallos WHERE despacho_id = p_vacio) <> '');
+
+  -- CHECKs de la tabla (insert directo; err() no aborta la transacción).
+  p_chk := pg_temp.mk_parte('p_fal_chk', pg_temp.mk_grupo('FALK'));
+  f := pg_temp.err(format('INSERT INTO traslados_cierre_fallos (despacho_id, motivo) VALUES (%L, '''')', p_chk));
+  PERFORM pg_temp.chk('S1b CHECK motivo: un motivo vacío se rechaza', f ~* 'check constraint');
+  f := pg_temp.err(format('INSERT INTO traslados_cierre_fallos (despacho_id, motivo, intentos) VALUES (%L, ''x'', 0)', p_chk));
+  PERFORM pg_temp.chk('S1b CHECK intentos: intentos < 1 se rechaza', f ~* 'check constraint');
+  f := pg_temp.err(format('INSERT INTO traslados_cierre_fallos (despacho_id, motivo) VALUES (%L, ''x'')',
+                          '00000000-0000-4000-8000-0000000000cc'));
+  PERFORM pg_temp.chk('S1b FK: no admite un despacho inexistente', f ~* 'foreign key');
+
+  -- Cascada: borrar la parte borra su fallo.
+  p_cas := pg_temp.mk_parte('p_fal_cas', pg_temp.mk_grupo('FALD'));
+  PERFORM traslados_registrar_fallo_cierre(p_cas, 'x', NULL);
+  PERFORM pg_temp.chk('S1b cascada: hay fila antes de borrar la parte',
+    EXISTS (SELECT 1 FROM traslados_cierre_fallos WHERE despacho_id = p_cas));
+  DELETE FROM traslados_despachos WHERE id = p_cas;
+  PERFORM pg_temp.chk('S1b cascada: borrar la parte borra su fallo',
+    NOT EXISTS (SELECT 1 FROM traslados_cierre_fallos WHERE despacho_id = p_cas));
+
+  -- Permisos y definición de la función.
+  f := 'traslados_registrar_fallo_cierre(uuid,text,text)';
+  PERFORM pg_temp.chk('S1b permisos: anon NO ejecuta', NOT has_function_privilege('anon', f, 'EXECUTE'));
+  PERFORM pg_temp.chk('S1b permisos: authenticated NO ejecuta', NOT has_function_privilege('authenticated', f, 'EXECUTE'));
+  PERFORM pg_temp.chk('S1b permisos: PUBLIC NO ejecuta',
+    (SELECT p2.proacl IS NOT NULL AND NOT EXISTS (SELECT 1 FROM aclexplode(p2.proacl) a WHERE a.grantee = 0)
+       FROM pg_proc p2 WHERE p2.oid = f::regprocedure));
+  PERFORM pg_temp.chk('S1b permisos: service_role SÍ ejecuta', has_function_privilege('service_role', f, 'EXECUTE'));
+  d := pg_get_functiondef(f::regprocedure);
+  PERFORM pg_temp.chk('S1b definición: SECURITY DEFINER, search_path, lock_timeout y FOR SHARE; sin lock de grupo',
+    d ~ 'SECURITY DEFINER' AND d ~ 'search_path' AND d ~ 'lock_timeout' AND d ~ 'FOR SHARE'
+    AND d !~ 'pg_advisory_xact_lock');
+  PERFORM pg_temp.chk('S1b definición: sin sobrecarga (una sola firma)',
+    (SELECT COUNT(*) FROM pg_proc p3 JOIN pg_namespace n ON n.oid = p3.pronamespace
+      WHERE n.nspname = 'public' AND p3.proname = 'traslados_registrar_fallo_cierre') = 1);
+END $$;
 
 -- ─── Resultado (siempre termina con un error controlado: nada se confirma) ──
 

@@ -403,6 +403,14 @@ test("obtenerGrupo: cada parte viva trae su resolución (esperando / bloqueada p
 });
 
 test("obtenerGrupo: parte En_recoleccion ya resuelta = cierre pendiente; si el cierre falló trae el motivo", async () => {
+  // La 049 aplicada: el fallo se persiste en la tabla (que manda al leer la vista).
+  bd.rpcs.traslados_registrar_fallo_cierre = async ({ p_despacho, p_motivo, p_codigo }) => {
+    const t = (bd.tablas.traslados_cierre_fallos ||= []);
+    const f = t.find((r) => r.despacho_id === p_despacho);
+    if (f) Object.assign(f, { motivo: p_motivo, codigo: p_codigo, intentos: f.intentos + 1, ultima_at: new Date().toISOString() });
+    else t.push({ despacho_id: p_despacho, motivo: p_motivo, codigo: p_codigo, intentos: 1, primera_at: new Date().toISOString(), ultima_at: new Date().toISOString() });
+    return { data: true, error: null };
+  };
   bd.tablas.traslados_items.push(contada(P1, "1"), fila(P2, "2"));
   cierreFalla = Object.assign(new Error("Cerrá la canastilla 3 antes de finalizar."), {
     statusCode: 409,

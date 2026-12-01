@@ -338,8 +338,17 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
   //     no se puede leer lanza 503 y la parte NO avanza (fail-closed): clasificar de más pone un
   //     Fantasma a un renglón ajeno.
   let alcance = null;
+  let limpiaFalloDeCierre = false;
   const actualizado = await DespachoModel.updateStatus(id, estado, {
     antes: async (actual) => {
+      // Reapertura de una parte agrupada (Pendiente_carga -> En_recoleccion): el motivo de un
+      // cierre fallido anterior ya no vale. Se decide con la fila ya leída (sin consulta extra).
+      // El cierre MANUAL de una parte agrupada (-> Pendiente_carga, no `interno`) también lo
+      // olvida: el cierre de la cola ya lo limpia por su cuenta (`intentarCerrarParte`).
+      limpiaFalloDeCierre =
+        Boolean(actual.grupo_id) &&
+        ((estado === "En_recoleccion" && actual.estado === "Pendiente_carga") ||
+          (estado === "Pendiente_carga" && !interno));
       // La config de priorización se lee UNA vez por invocación (la guardia y el alcance la comparten).
       const memo = {};
       if (!interno && (estado === "Pendiente_carga" || estado === "Recolectado") && actual.grupo_id) {
@@ -361,6 +370,10 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
       }
     },
   });
+
+  // Best-effort y después de la escritura: `limpiarFallo` nunca lanza. Machado / despachos sueltos
+  // (sin grupo) no entran: cero consultas extra.
+  if (limpiaFalloDeCierre) await Priorizacion.limpiarFallo(id);
 
   // Recién con el estado ya avanzado, persistimos la firma.
   if (firmaData) {

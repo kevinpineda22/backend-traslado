@@ -1,6 +1,7 @@
 import { test, mock, before } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { sinComentariosSql } from "./helpers/sqlSinComentarios.js";
 
 /* =============================================================================
    Contrato ESTÁTICO de sql/047_priorizacion_cola.sql (S4a.1 / S4a.2).
@@ -19,10 +20,7 @@ import { readFileSync } from "node:fs";
 const RUTA = new URL("../sql/047_priorizacion_cola.sql", import.meta.url);
 const sqlCompleto = readFileSync(RUTA, "utf8");
 // Sin comentarios de línea: los encabezados mencionan SKIP LOCKED, DROP, etc. a propósito.
-const sql = sqlCompleto
-  .split("\n")
-  .map((l) => l.replace(/--.*$/, ""))
-  .join("\n");
+const sql = sinComentariosSql(sqlCompleto);
 
 const ESCRITURA = [
   "traslados_reclamar",

@@ -3,6 +3,7 @@ import * as RevisionModel from "../models/Revision.model.js";
 import * as RiesgoModel from "../models/Riesgo.model.js";
 import * as GrupoModel from "../models/Grupo.model.js";
 import * as ColaModel from "../models/Cola.model.js";
+import * as CierreFallosModel from "../models/CierreFallos.model.js";
 import * as UbicacionModel from "../models/Ubicacion.model.js";
 import * as DespachoModel from "../models/Despacho.model.js";
 import { createError } from "../middleware/errorHandler.js";
@@ -385,10 +386,12 @@ export function registrarCierreDePartes(fn) {
 
 /**
  * Último fallo del cierre automático por parte (para mostrarlo "bloqueada: motivo" al admin).
- * Vive en memoria del proceso (BEST-EFFORT, por instancia: con varias instancias, o tras un reinicio,
- * el motivo puede no estar): es solo el MOTIVO. Que una parte está lista y sin cerrar se
- * deduce siempre de los datos (En_recoleccion + resuelta), con o sin este mapa.
- * @type {Map<string, {motivo: string, codigo: string|null, at: string}>}
+ * RESPALDO en memoria del proceso (por instancia): la fuente es la tabla `traslados_cierre_fallos`
+ * (049, `CierreFallos.model`), que sobrevive a reinicios y ven todas las instancias. El Map se
+ * escribe siempre y se lee solo si la tabla no tiene la parte (o no se puede leer / no existe).
+ * Que una parte está lista y sin cerrar se deduce siempre de los datos (En_recoleccion +
+ * resuelta), con o sin este mapa.
+ * @type {Map<string, {motivo: string, codigo: string|null, intentos: number, ultima_at: string}>}
  */
 const fallosCierre = new Map();
 
@@ -406,11 +409,67 @@ function esCarreraDeCierre(err) {
   return !err.codigo && /cambió de estado|Transición inválida/i.test(String(err.message || ""));
 }
 
+/**
+ * Fallos que NO se registran: no son accionables para el admin. Las carreras (otro ya movió la
+ * parte), PARTE_SIN_RESOLVER (la parte volvió a tener cola: se resuelve sola) y COLA_OCUPADA
+ * (503 por lock_timeout: se reintenta).
+ */
+function esFalloNoRegistrable(err) {
+  return esCarreraDeCierre(err) || err?.codigo === "PARTE_SIN_RESOLVER" || err?.codigo === "COLA_OCUPADA";
+}
+
 /** Mensaje apto para el admin: los errores de negocio se muestran, los internos no. */
 function motivoDeFallo(err) {
-  return err?.statusCode && err.statusCode < 500
-    ? String(err.message)
-    : "El cierre automático falló por un error interno. Reintentá con «cerrar parte».";
+  if (err?.statusCode && err.statusCode < 500) {
+    // Nunca en blanco: la tabla exige motivo <> '' y el admin necesita leer algo.
+    return String(err.message ?? "").trim() || "El cierre de la parte falló. Reintentá con «cerrar parte».";
+  }
+  return "El cierre de la parte falló por un error interno. Reintentá con «cerrar parte».";
+}
+
+/**
+ * Registra el fallo real de un cierre: Map local (siempre) + tabla (best-effort). NUNCA lanza:
+ * el error original del cierre es el que importa y no se puede tapar con uno de persistencia.
+ */
+async function registrarFallo(parteId, err) {
+  const motivo = motivoDeFallo(err);
+  const codigo = err?.codigo ?? null;
+  const ahora = new Date().toISOString();
+  fallosCierre.set(parteId, {
+    motivo,
+    codigo,
+    intentos: (fallosCierre.get(parteId)?.intentos ?? 0) + 1,
+    ultima_at: ahora,
+  });
+  try {
+    await CierreFallosModel.registrar(parteId, { motivo, codigo });
+  } catch (e) {
+    console.warn(`[cola] no se pudo guardar el fallo de cierre de la parte ${parteId}: ${e?.message}`);
+  }
+}
+
+/**
+ * Olvida el fallo de una parte (cierre exitoso o reapertura): Map + tabla (best-effort). NUNCA lanza.
+ */
+export async function limpiarFallo(parteId) {
+  fallosCierre.delete(parteId);
+  try {
+    await CierreFallosModel.limpiar(parteId);
+  } catch (e) {
+    console.warn(`[cola] no se pudo limpiar el fallo de cierre de la parte ${parteId}: ${e?.message}`);
+  }
+}
+
+/** Forma pública del bloqueo: `at` es alias de `ultima_at` (compatibilidad con el front anterior). */
+function aBloqueo(f) {
+  if (!f) return null;
+  return {
+    motivo: f.motivo,
+    codigo: f.codigo ?? null,
+    intentos: f.intentos ?? 1,
+    ultima_at: f.ultima_at,
+    at: f.ultima_at,
+  };
 }
 
 /**
@@ -424,15 +483,24 @@ async function intentarCerrarParte(parteId) {
   }
   try {
     await cerrarParteFn(parteId);
-    fallosCierre.delete(parteId);
-    return { cerrada: true };
   } catch (err) {
-    if (esCarreraDeCierre(err)) return { cerrada: false };
+    if (esFalloNoRegistrable(err)) {
+      if (err?.codigo === "PARTE_SIN_RESOLVER") {
+        // No debería pasar: se cierra solo una parte ya resuelta. Si ocurre (la compuerta de la 050
+        // la vio con cola o dueño bloqueante) hay que poder encontrarlo en el log.
+        console.error(`[cola] la parte ${parteId} se evaluó resuelta pero el cierre dijo PARTE_SIN_RESOLVER: ${err.message}`);
+      } else if (!esCarreraDeCierre(err)) {
+        console.warn(`[cola] cierre de la parte ${parteId} no completado (${err.codigo}): se reintenta`);
+      }
+      return { cerrada: false };
+    }
     const bloqueo = { parte_id: parteId, motivo: motivoDeFallo(err), codigo: err?.codigo ?? null };
-    fallosCierre.set(parteId, { motivo: bloqueo.motivo, codigo: bloqueo.codigo, at: new Date().toISOString() });
+    await registrarFallo(parteId, err);
     console.error(`[cola] no se pudo cerrar la parte ${parteId}: ${err?.message}`);
     return { cerrada: false, bloqueo };
   }
+  await limpiarFallo(parteId);
+  return { cerrada: true };
 }
 
 /** Renglones de las partes dadas (columnas mínimas) y estado de sesión de cada usuario del grupo. */
@@ -523,18 +591,35 @@ export async function resolucionDePartes(grupoId, despachos) {
     vivas.map((d) => d.id),
   );
   const porParte = agruparPorParte(filas);
-  for (const d of vivas) {
+  const calculadas = vivas.map((d) => {
     const r = Resolucion.calcularResolucion(porParte.get(d.id) ?? [], estados);
-    const cierrePendiente = d.estado === "En_recoleccion" && r.resuelta && r.total > 0;
+    return { d, r, cierrePendiente: d.estado === "En_recoleccion" && r.resuelta && r.total > 0 };
+  });
+
+  // La tabla de fallos se lee SOLO si alguna parte tiene el cierre pendiente (una consulta, en
+  // lote). Si no se puede leer (o no existe todavía) se usa el Map de esta instancia.
+  let enBase = null;
+  const pendientes = calculadas.filter((c) => c.cierrePendiente).map((c) => c.d.id);
+  if (pendientes.length > 0) {
+    try {
+      enBase = await CierreFallosModel.leerDe(pendientes);
+    } catch (e) {
+      console.warn(`[cola] no se pudieron leer los fallos de cierre: ${e?.message}`);
+    }
+  }
+
+  for (const { d, r, cierrePendiente } of calculadas) {
+    // La tabla manda cuando se pudo leer: sin fila ahí NO hay bloqueo (un Map viejo de esta
+    // instancia no debe inventarlo). El Map solo sirve si la tabla no se pudo leer (enBase === null).
+    const guardado = enBase ? enBase.get(d.id) : fallosCierre.get(d.id);
+    const bloqueo = cierrePendiente ? aBloqueo(guardado) : null;
     resoluciones.set(d.id, {
       estado: r.estado,
       en_cola: r.en_cola,
       bloqueada_por: r.bloqueada_por,
       cierre_pendiente: cierrePendiente,
-      bloqueo: cierrePendiente ? (fallosCierre.get(d.id) ?? null) : null,
-      mensaje: cierrePendiente
-        ? (fallosCierre.get(d.id)?.motivo ?? "Resuelta: lista para cerrar.")
-        : Resolucion.mensajeResolucion(r),
+      bloqueo,
+      mensaje: cierrePendiente ? (bloqueo?.motivo ?? "Resuelta: lista para cerrar.") : Resolucion.mensajeResolucion(r),
     });
   }
   return { resoluciones, filas };
@@ -1103,15 +1188,13 @@ export async function cerrarParte(grupoId, parteId, { admin } = {}) {
   }
   try {
     await cerrarParteFn(parteId);
-    fallosCierre.delete(parteId);
   } catch (err) {
-    fallosCierre.set(parteId, {
-      motivo: motivoDeFallo(err),
-      codigo: err?.codigo ?? null,
-      at: new Date().toISOString(),
-    });
+    // Solo fallos reales: una carrera, PARTE_SIN_RESOLVER o COLA_OCUPADA no se guardan. En todo
+    // caso el error ORIGINAL es el que sale (registrarFallo nunca lanza).
+    if (!esFalloNoRegistrable(err)) await registrarFallo(parteId, err);
     throw err;
   }
+  await limpiarFallo(parteId);
 
   // Soltar a alguien pudo dejar resuelta otra parte.
   return {
@@ -1183,7 +1266,7 @@ export async function cerrarGrupo(grupoId, { admin } = {}) {
       salida.desajustes_borrador.push(...(dev.desajustes ?? []).map((d) => ({ parte_id: p.id, ...d })));
       if (await DespachoModel.eliminarParteVacia(p.id)) {
         salida.partes_eliminadas.push(p.id);
-        fallosCierre.delete(p.id);
+        fallosCierre.delete(p.id); // la tabla se limpia sola: ON DELETE CASCADE
       } else if (p.estado === "Creado") {
         // Conserva renglones atendidos: hay que iniciarla para que entre a la resolución.
         try {

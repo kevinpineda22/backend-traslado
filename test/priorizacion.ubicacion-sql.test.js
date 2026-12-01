@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { sinComentariosSql } from "./helpers/sqlSinComentarios.js";
 
 /* =============================================================================
    Contrato ESTÁTICO de sql/048_priorizacion_ubicacion.sql (S5.1).
@@ -12,10 +13,7 @@ import { readFileSync } from "node:fs";
    ============================================================================= */
 
 const sqlCompleto = readFileSync(new URL("../sql/048_priorizacion_ubicacion.sql", import.meta.url), "utf8");
-const sql = sqlCompleto
-  .split("\n")
-  .map((l) => l.replace(/--.*$/, ""))
-  .join("\n");
+const sql = sinComentariosSql(sqlCompleto);
 const checks = readFileSync(new URL("../sql/tests/048_ubicacion_checks.sql", import.meta.url), "utf8");
 
 test("048: define la tabla con PK (item_id, usuario), FK con cascade y los dos valores válidos", () => {

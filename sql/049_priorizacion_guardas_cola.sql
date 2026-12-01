@@ -4,10 +4,10 @@
 -- ---------------------------------------------------------------------------
 --
 -- ╔═══════════════════════════════════════════════════════════════════════════╗
--- ║  NO APLICAR TODAVÍA. Este archivo se completa en la S1b (tabla            ║
--- ║  traslados_cierre_fallos + traslados_registrar_fallo_cierre). Es UN SOLO  ║
--- ║  archivo y el usuario lo aplica COMPLETO, una vez, cuando la S1b esté     ║
--- ║  commiteada (spec M9). Hoy contiene solo la parte S1a.                    ║
+-- ║  ARCHIVO COMPLETO (S1a + S1b): se aplica ENTERO, UNA SOLA vez, en el SQL  ║
+-- ║  Editor de Supabase. Después se corre sql/tests/049_guardas_cola_checks   ║
+-- ║  .sql (debe terminar en "TODOS OK"). Es idempotente, pero no hace falta   ║
+-- ║  repetirlo. La 050 exige que esta 049 ya esté aplicada.                   ║
 -- ╚═══════════════════════════════════════════════════════════════════════════╝
 --
 -- QUÉ RESUELVE (parte S1a)
@@ -60,10 +60,29 @@
 -- si el lock del grupo no se consigue en 5 s falla con 55P03 (el backend lo traduce a 503
 -- COLA_OCUPADA) en vez de colgar al cliente.
 --
+-- QUÉ RESUELVE (parte S1b)
+-- El motivo por el que falló el cierre automático de una parte (p. ej. canastillas abiertas) vivía
+-- en un Map en memoria del proceso: se perdía al reiniciar y cada instancia veía el suyo. Ahora
+-- se guarda en la base, con la cantidad de intentos.
+--   traslados_cierre_fallos (tabla, una fila por parte): despacho_id (PK, FK ON DELETE CASCADE:
+--       borrar la parte borra su fallo), motivo, codigo, intentos, primera_at, ultima_at. RLS
+--       activa y SIN policies: solo service_role (bypassa RLS) la toca; anon/authenticated no.
+--   traslados_registrar_fallo_cierre(p_despacho, p_motivo, p_codigo) -> boolean
+--       Inserta el fallo o, si ya existía, suma `intentos` en la propia sentencia (atómico: un
+--       upsert de PostgREST no puede incrementar). Toma FOR SHARE la fila de la parte y solo
+--       escribe mientras sigue En_recoleccion (si no, devuelve false y no escribe): así se
+--       serializa con la compuerta de cierre de la 050, que la toma FOR UPDATE, y nunca queda
+--       un fallo de una parte que ya cerró. No toma el lock de grupo (una sola fila).
+--   Leer y borrar se hacen por PostgREST desde el backend (select / delete por despacho_id).
+-- CREATE TABLE con la FK toma un lock breve sobre traslados_despachos: el `SET LOCAL lock_timeout`
+-- de arriba lo limita a 3 s (si hay tráfico en esa tabla falla limpio y se reintenta).
+--
 -- COMPATIBILIDAD (todo es ADITIVO)
---   · Funciones nuevas: nada existente las referencia.
+--   · Objetos nuevos (funciones y una tabla): nada existente los referencia.
 --   · El backend nuevo prueba la función; si no está (PGRST202 / 42883 nombrándola) cae al
 --     camino anterior con un aviso en el log ("la ventana de carrera sigue abierta").
+--     Con los fallos de cierre, si falta la tabla o la función (42P01 / PGRST205 / PGRST202) el
+--     backend usa su Map en memoria y avisa una vez que falta aplicar la 049.
 --   · Con la bandera `priorizacion.activa` apagada el backend no la usa.
 --
 -- SEGURIDAD: SECURITY DEFINER + search_path fijo; EXECUTE solo para service_role.
@@ -71,7 +90,8 @@
 -- ORDEN DE DESPLIEGUE: después de la 047/048 y ANTES de encender `priorizacion.activa`.
 -- IDEMPOTENTE (CREATE OR REPLACE). Una sola transacción: si algo falla no se aplica nada.
 --
--- Pruebas: sql/tests/049_guardas_cola_checks.sql (BEGIN … ROLLBACK).
+-- Pruebas: sql/tests/049_guardas_cola_checks.sql (BEGIN … ROLLBACK). La verificación del final
+-- va DESPUÉS del COMMIT a propósito: el SQL Editor muestra el resultado de la ÚLTIMA sentencia.
 -- ---------------------------------------------------------------------------
 
 -- SET LOCAL limita la espera de locks del DDL a 3 s y se descarta solo al terminar la
@@ -198,21 +218,59 @@ REVOKE ALL ON FUNCTION traslados_reclamar_extra(uuid, text, integer, integer)
 GRANT EXECUTE ON FUNCTION traslados_reclamar_extra(uuid, text, integer, integer)
   TO service_role;
 
--- ═══ S1b INSERTA AQUÍ (tabla traslados_cierre_fallos y traslados_registrar_fallo_cierre) ═══
--- Todo lo de la S1b va ANTES de la verificación y del NOTIFY; el NOTIFY es lo último del archivo.
+-- ─── Fallos de cierre (S1b) ─────────────────────────────────────────────────
 
--- ─── Verificación ───────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS traslados_cierre_fallos (
+  despacho_id  uuid        PRIMARY KEY REFERENCES traslados_despachos(id) ON DELETE CASCADE,
+  motivo       text        NOT NULL CHECK (motivo <> ''),
+  codigo       text,
+  intentos     integer     NOT NULL DEFAULT 1 CHECK (intentos >= 1),
+  primera_at   timestamptz NOT NULL DEFAULT now(),
+  ultima_at    timestamptz NOT NULL DEFAULT now()
+);
 
-SELECT
-  (SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public'
-      AND p.proname IN ('traslados_reclamar_extra', 'traslados_cola_conteo'))   AS funciones_esperadas_2,
-  (SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public' AND p.proname = 'traslados_reclamar')            AS reclamar_sin_sobrecarga_esperada_1,
-  (SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public'
-      AND p.proname IN ('traslados_reclamar_extra', 'traslados_cola_conteo')
-      AND has_function_privilege('anon', p.oid, 'EXECUTE'))                     AS ejecutables_por_anon_esperadas_0;
+-- RLS activa y sin policies: solo service_role (que bypassa RLS) accede.
+ALTER TABLE traslados_cierre_fallos ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE traslados_cierre_fallos
+  FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE traslados_cierre_fallos
+  TO service_role;
+
+CREATE OR REPLACE FUNCTION traslados_registrar_fallo_cierre(
+  p_despacho  uuid,
+  p_motivo    text,
+  p_codigo    text
+) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+SET lock_timeout = '5s'
+AS $$
+BEGIN
+  -- FOR SHARE sobre la parte: espera a una transacción que la tenga FOR UPDATE (la compuerta de
+  -- cierre) y la deja en pie mientras se escribe el fallo. Solo mientras está En_recoleccion.
+  PERFORM 1 FROM traslados_despachos WHERE id = p_despacho AND estado = 'En_recoleccion' FOR SHARE;
+  IF NOT FOUND THEN RETURN false; END IF;
+
+  -- Mismo reloj en el insert y en el update (clock_timestamp): el default now() es el inicio de
+  -- la transacción y haría que primera_at y ultima_at no concordaran entre los dos caminos.
+  INSERT INTO traslados_cierre_fallos (despacho_id, motivo, codigo, primera_at, ultima_at)
+  VALUES (p_despacho, COALESCE(NULLIF(btrim(p_motivo), ''), 'El cierre de la parte falló.'), p_codigo,
+          clock_timestamp(), clock_timestamp())
+  ON CONFLICT (despacho_id) DO UPDATE SET
+    motivo    = EXCLUDED.motivo,
+    codigo    = EXCLUDED.codigo,
+    intentos  = traslados_cierre_fallos.intentos + 1,
+    ultima_at = clock_timestamp();
+
+  RETURN true;
+END
+$$;
+
+REVOKE ALL ON FUNCTION traslados_registrar_fallo_cierre(uuid, text, text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION traslados_registrar_fallo_cierre(uuid, text, text)
+  TO service_role;
 
 -- PostgREST cachea el esquema: sin esto supabase.rpc() puede responder PGRST202. La
 -- notificación se entrega al confirmar la transacción.
@@ -220,8 +278,35 @@ NOTIFY pgrst, 'reload schema';
 
 COMMIT;
 
+-- ─── Verificación (después del COMMIT: es la sentencia cuyo resultado muestra el Editor) ───
+-- Esperado: funciones_esperadas_3 = 3 · tabla_esperada_1 = 1 · rls_activa_esperada_1 = 1 ·
+-- policies_esperadas_0 = 0 · reclamar_sin_sobrecarga_esperada_1 = 1 · ejecutables_por_anon_esperadas_0 = 0
+
+SELECT
+  (SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname IN ('traslados_reclamar_extra', 'traslados_cola_conteo',
+                        'traslados_registrar_fallo_cierre'))                    AS funciones_esperadas_3,
+  (SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = 'traslados_cierre_fallos'
+      AND c.relkind = 'r')                                                      AS tabla_esperada_1,
+  (SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = 'traslados_cierre_fallos'
+      AND c.relrowsecurity)                                                     AS rls_activa_esperada_1,
+  (SELECT COUNT(*) FROM pg_policies
+    WHERE schemaname = 'public' AND tablename = 'traslados_cierre_fallos')      AS policies_esperadas_0,
+  (SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname = 'traslados_reclamar')            AS reclamar_sin_sobrecarga_esperada_1,
+  (SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname IN ('traslados_reclamar_extra', 'traslados_cola_conteo',
+                        'traslados_registrar_fallo_cierre')
+      AND has_function_privilege('anon', p.oid, 'EXECUTE'))                     AS ejecutables_por_anon_esperadas_0;
+
 -- ─── ROLLBACK (manual; NO se corre solo) ────────────────────────────────────
 -- El backend vuelve solo al camino anterior al no encontrar la función.
 --
 -- DROP FUNCTION IF EXISTS traslados_reclamar_extra(uuid, text, integer, integer);
 -- DROP FUNCTION IF EXISTS traslados_cola_conteo(uuid, text);
+-- DROP FUNCTION IF EXISTS traslados_registrar_fallo_cierre(uuid, text, text);
+-- DROP TABLE IF EXISTS traslados_cierre_fallos;   -- solo DESPUÉS de quitar la 050 (la referencia)

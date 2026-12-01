@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { sinComentariosSql } from "./helpers/sqlSinComentarios.js";
 import { COLA, COLA_PARTES } from "./fixtures/priorizacionParidad.js";
 
 /* =============================================================================
-   Contrato ESTÁTICO de sql/049_priorizacion_guardas_cola.sql (parte S1a: +40 atómico).
+   Contrato ESTÁTICO de sql/049_priorizacion_guardas_cola.sql (S1a: +40 atómico; S1b: fallos de cierre).
    No ejecuta SQL: ata por texto lo que se rompe en silencio (orden del lock, search_path,
    lock_timeout, grants con firma exacta, regla de '' = libre, paridad con los fixtures).
    El comportamiento real va en sql/tests/049_guardas_cola_checks.sql.
@@ -12,11 +13,7 @@ import { COLA, COLA_PARTES } from "./fixtures/priorizacionParidad.js";
 
 const completo = readFileSync(new URL("../sql/049_priorizacion_guardas_cola.sql", import.meta.url), "utf8");
 const checks = readFileSync(new URL("../sql/tests/049_guardas_cola_checks.sql", import.meta.url), "utf8");
-const sinComentarios = (t) =>
-  t
-    .split("\n")
-    .map((l) => l.replace(/--.*$/, ""))
-    .join("\n");
+const sinComentarios = sinComentariosSql;
 const sql = sinComentarios(completo);
 
 function cuerpo(nombre) {
@@ -119,34 +116,112 @@ test("F1: si el +40 no asigna nada (nuevas_unidades = 0) lanza COLA_VACIA y el c
 test("no modifica ni sobrecarga traslados_reclamar; sin SKIP LOCKED; aditivo", () => {
   assert.doesNotMatch(sql, /CREATE OR REPLACE FUNCTION traslados_reclamar\(/);
   assert.doesNotMatch(sql, /SKIP\s+LOCKED/i);
-  assert.doesNotMatch(sql, /\bDROP\b|\bTRUNCATE\b|\bDELETE\b/i);
+  // Ningún DROP / TRUNCATE / DELETE (los únicos "DELETE" legítimos: la FK `ON DELETE CASCADE` y el GRANT de la tabla).
+  assert.doesNotMatch(sql.replace(/ON DELETE CASCADE/g, "").replace(/GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE/g, ""), /\bDROP\b|\bTRUNCATE\b|\bDELETE\b/i);
 });
 
-test("F6: DDL en una transacción con SET LOCAL lock_timeout (sin SET/RESET de sesión) y NOTIFY al final", () => {
+test("F6: DDL en una transacción con SET LOCAL lock_timeout (sin SET/RESET de sesión) y NOTIFY al final del DDL", () => {
   assert.match(sql, /^\s*BEGIN;\s*SET LOCAL lock_timeout = '3s';/m);
   assert.doesNotMatch(sql, /RESET lock_timeout/);
   assert.doesNotMatch(sql, /^SET lock_timeout = '3s'/m);
   const iBegin = sql.indexOf("BEGIN;");
-  const iUltimoGrant = sql.lastIndexOf("GRANT EXECUTE ON FUNCTION");
+  const iUltimoGrant = Math.max(sql.lastIndexOf("GRANT EXECUTE ON FUNCTION"), sql.lastIndexOf("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE"));
   const iNotify = sql.indexOf("NOTIFY pgrst, 'reload schema';");
   const iCommit = sql.lastIndexOf("COMMIT;");
   assert.ok(iBegin >= 0 && iBegin < sql.indexOf("CREATE OR REPLACE FUNCTION"));
   assert.ok(iUltimoGrant < iNotify && iNotify < iCommit, "NOTIFY después de todos los GRANT y antes del COMMIT");
   assert.equal(sql.match(/NOTIFY pgrst/g).length, 1);
-  // Nada posterior al NOTIFY salvo el COMMIT.
+  // Entre el NOTIFY y el COMMIT no hay nada más.
   assert.equal(sql.slice(iNotify + "NOTIFY pgrst, 'reload schema';".length, iCommit).trim(), "");
 });
 
-test("F6: marcador explícito de dónde inserta la S1b (antes de la verificación y del NOTIFY)", () => {
-  const marca = completo.indexOf("S1b INSERTA AQUÍ");
-  assert.ok(marca >= 0, "falta el marcador");
-  assert.ok(marca < completo.indexOf("NOTIFY pgrst"));
-  assert.ok(marca > completo.lastIndexOf("GRANT EXECUTE ON FUNCTION traslados_cola_conteo"));
+test("la verificación va DESPUÉS del COMMIT (el SQL Editor muestra el resultado de la ÚLTIMA sentencia)", () => {
+  const iCommit = sql.lastIndexOf("COMMIT;");
+  const iVerif = sql.lastIndexOf("SELECT\n");
+  assert.ok(iVerif > iCommit, "el SELECT de verificación sigue al COMMIT");
+  const verif = sql.slice(iVerif);
+  assert.match(verif, /traslados_cierre_fallos/);
+  assert.match(verif, /traslados_registrar_fallo_cierre/);
+  assert.equal(sql.slice(0, iCommit).includes("SELECT\n  (SELECT COUNT(*)"), false, "no hay verificación antes del COMMIT");
 });
 
-test("el encabezado avisa que el archivo se completa en la S1b y no se aplica antes", () => {
-  assert.match(completo, /NO APLICAR/);
+test("el marcador de la S1b ya no está: el archivo está completo", () => {
+  assert.doesNotMatch(completo, /S1b INSERTA AQU/);
+  assert.ok(completo.indexOf("CREATE TABLE IF NOT EXISTS traslados_cierre_fallos") < completo.indexOf("NOTIFY pgrst"));
+  assert.ok(completo.indexOf("CREATE OR REPLACE FUNCTION traslados_registrar_fallo_cierre(") < completo.indexOf("NOTIFY pgrst"));
+});
+
+test("encabezado final: archivo completo (S1a + S1b), se aplica UNA vez y luego se corren los checks", () => {
+  assert.doesNotMatch(completo, /NO APLICAR/);
+  assert.match(completo, /COMPLETO/);
+  assert.match(completo, /UNA (sola )?vez/i);
+  assert.match(completo, /sql\/tests\/049_guardas_cola_checks\.sql/);
+  assert.match(completo, /S1a/);
   assert.match(completo, /S1b/);
+});
+
+/* ── S1b: traslados_cierre_fallos y traslados_registrar_fallo_cierre ─────── */
+
+test("S1b: tabla traslados_cierre_fallos (PK + FK en cascada, CHECKs, defaults) y RLS sin policies", () => {
+  const i = sql.indexOf("CREATE TABLE IF NOT EXISTS traslados_cierre_fallos");
+  assert.ok(i >= 0, "falta la tabla");
+  const ddl = sql.slice(i, sql.indexOf(");", i)).replace(/\s+/g, " ");
+  assert.match(ddl, /despacho_id uuid PRIMARY KEY REFERENCES traslados_despachos\(id\) ON DELETE CASCADE/);
+  assert.match(ddl, /motivo text NOT NULL CHECK \(motivo <> ''\)/);
+  assert.match(ddl, /codigo text,/);
+  assert.match(ddl, /intentos integer NOT NULL DEFAULT 1 CHECK \(intentos >= 1\)/);
+  assert.match(ddl, /primera_at timestamptz NOT NULL DEFAULT now\(\)/);
+  assert.match(ddl, /ultima_at timestamptz NOT NULL DEFAULT now\(\)/);
+  assert.match(sql, /ALTER TABLE traslados_cierre_fallos ENABLE ROW LEVEL SECURITY;/);
+  assert.doesNotMatch(sql, /CREATE POLICY/i, "RLS activa y SIN policies: solo service_role (bypass)");
+  assert.match(sql, /REVOKE ALL ON TABLE traslados_cierre_fallos\s+FROM PUBLIC, anon, authenticated;/);
+  assert.match(sql, /GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE traslados_cierre_fallos\s+TO service_role;/);
+  assert.doesNotMatch(sql, /GRANT ALL/i, "privilegios mínimos: sin TRUNCATE / REFERENCES / TRIGGER");
+});
+
+test("S1b: traslados_registrar_fallo_cierre — FOR SHARE sobre la fila de la parte En_recoleccion, sin lock de grupo", () => {
+  const { cabecera, cuerpo: c } = cuerpo("traslados_registrar_fallo_cierre");
+  const h = cabecera.replace(/\s+/g, " ");
+  assert.match(h, /\(\s*p_despacho uuid, p_motivo text, p_codigo text\s*\) RETURNS boolean/);
+  assert.match(cabecera, /SECURITY DEFINER/);
+  assert.match(cabecera, /SET search_path = public, pg_temp/);
+  assert.match(cabecera, /SET lock_timeout = '5s'/);
+  const n = c.replace(/\s+/g, " ");
+  assert.match(n, /PERFORM 1 FROM traslados_despachos WHERE id = p_despacho AND estado = 'En_recoleccion' FOR SHARE;/);
+  assert.match(n, /IF NOT FOUND THEN RETURN false; END IF;/);
+  assert.doesNotMatch(c, /pg_advisory_xact_lock/, "una sola fila: sin lock de grupo (exenta de GX.4)");
+  assert.doesNotMatch(c, /FOR UPDATE/);
+  assert.ok(n.indexOf("FOR SHARE") < n.indexOf("INSERT INTO traslados_cierre_fallos"), "primero el lock de la parte");
+});
+
+test("S1b: el UPSERT suma `intentos` en la base (atómico) y refresca motivo/codigo/ultima_at; primera_at no cambia", () => {
+  const n = cuerpo("traslados_registrar_fallo_cierre").cuerpo.replace(/\s+/g, " ");
+  assert.match(n, /ON CONFLICT \(despacho_id\) DO UPDATE SET/);
+  assert.match(n, /intentos = traslados_cierre_fallos\.intentos \+ 1/);
+  assert.match(n, /motivo = EXCLUDED\.motivo/);
+  assert.match(n, /codigo = EXCLUDED\.codigo/);
+  assert.match(n, /ultima_at = clock_timestamp\(\)/);
+  assert.doesNotMatch(n, /primera_at = /, "primera_at queda como estaba");
+  // Insert y update usan el mismo reloj (clock_timestamp), no el now() de la transacción.
+  assert.match(
+    n,
+    /INSERT INTO traslados_cierre_fallos \(despacho_id, motivo, codigo, primera_at, ultima_at\) VALUES \(p_despacho, .*?, p_codigo, clock_timestamp\(\), clock_timestamp\(\)\)/,
+  );
+  assert.match(n, /RETURN true;/);
+  assert.match(n, /NULLIF\(btrim\(p_motivo\), ''\)/, "un motivo vacío no rompe el CHECK");
+});
+
+test("S1b: REVOKE/GRANT con la firma exacta de la función de fallos", () => {
+  assert.match(
+    sql,
+    /REVOKE ALL ON FUNCTION traslados_registrar_fallo_cierre\(uuid, text, text\)\s+FROM PUBLIC, anon, authenticated;/,
+  );
+  assert.match(sql, /GRANT EXECUTE ON FUNCTION traslados_registrar_fallo_cierre\(uuid, text, text\)\s+TO service_role;/);
+});
+
+test("S1b: la 049 completa solo agrega objetos nuevos (no altera ni borra nada existente)", () => {
+  assert.doesNotMatch(sql, /ALTER TABLE (?!traslados_cierre_fallos ENABLE ROW LEVEL SECURITY)/);
+  assert.doesNotMatch(sql, /CREATE (UNIQUE )?INDEX/i);
 });
 
 test("F7: el encabezado documenta trim() vs btrim(), collation de lower() y la regla de ''", () => {
@@ -209,7 +284,8 @@ test("C04b (X0 sin pendientes) afirma = 'OK', no <> 'COLA_VACIA'", () => {
 
 test("checks F1/F2: sin sesión igual a la 047, terminada -> SESION_TERMINADA, +40 sin asignación se deshace", () => {
   for (const nombre of [
-    "F1 ",
+    "F1a",
+    "F1b",
     "F2 sin sesión y cola vacía",
     "F2 usuario terminado",
   ]) {
@@ -221,4 +297,32 @@ test("los checks terminan con resumen y ROLLBACK, y arrancan con BEGIN", () => {
   assert.match(checks, /^BEGIN;/m);
   assert.match(checks, /049_guardas_cola_checks RESULTADO: TODOS OK/);
   assert.match(checks.trimEnd(), /ROLLBACK;$/);
+});
+
+test("checks S1b: registrar inserta/incrementa, no escribe fuera de En_recoleccion, cascada, RLS y permisos", () => {
+  for (const nombre of [
+    "S1b tabla existe con RLS activa y sin policies",
+    "S1b anon/authenticated sin privilegios sobre la tabla",
+    "S1b service_role SELECT",
+    "S1b service_role INSERT",
+    "S1b service_role UPDATE",
+    "S1b service_role DELETE",
+    "S1b registrar inserta intentos=1",
+    "S1b registrar repetido suma intentos",
+    "S1b primera_at no cambia",
+    "S1b registrar devuelve false y no escribe",
+    "S1b motivo vacío",
+    "S1b CHECK motivo",
+    "S1b CHECK intentos",
+    "S1b cascada",
+    "S1b permisos",
+    "S1b definición",
+  ]) {
+    assert.match(checks, new RegExp(`pg_temp\\.chk\\('${nombre}`), nombre);
+  }
+});
+
+test("checks: no hay ningún marcador pendiente de la S1b", () => {
+  assert.doesNotMatch(checks, /PARTE S1b[^\n]*\n--\s*Se agrega en la S1b/);
+  assert.doesNotMatch(checks, /NO APLICAR/);
 });
