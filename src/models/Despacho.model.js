@@ -1860,10 +1860,10 @@ export async function agregarItemsBorrador(id, items) {
  * Rechaza un borrador vacío: un despacho sin ítems no es nada que recolectar, y
  * llegaría al despachador como una lista en blanco.
  */
-export async function finalizarBorrador(id, { despachadorId } = {}) {
+export async function finalizarBorrador(id, { despachadorId, omitirDespachadorSi } = {}) {
   const { data: cab } = await supabase
     .from(TABLE)
-    .select("estado, traslados_items(id)")
+    .select("estado, destino, traslados_items(id)")
     .eq("id", id)
     .single();
 
@@ -1891,7 +1891,13 @@ export async function finalizarBorrador(id, { despachadorId } = {}) {
   // listado"): mientras estuvo en Borrador el despachador no lo veía, así que la
   // espera real arranca en la ÚLTIMA publicación, no en la primera.
   const patch = { estado: "Creado", updated_at: ahora, disponible_at: ahora, publicado_at: ahora };
-  if (despachadorId) patch.despachador_id = despachadorId;
+  // `omitirDespachadorSi(destino)`: con la priorización activa la parte se agrupa y se
+  // atiende por la cola (sin dueño). Un `despachador_id` en una parte agrupada haría que
+  // el cierre de cualquier otro despachador fallara con 403, así que no se escribe. Si la
+  // unión al grupo falla después, la parte queda legacy SIN dueño: cualquiera puede tomarla.
+  if (despachadorId && !(omitirDespachadorSi && (await omitirDespachadorSi(cab.destino)))) {
+    patch.despachador_id = despachadorId;
+  }
 
   const { data, error } = await supabase
     .from(TABLE)
@@ -1936,7 +1942,7 @@ export async function finalizarBorrador(id, { despachadorId } = {}) {
 export async function reabrirBorrador(id) {
   const { data: cab } = await supabase
     .from(TABLE)
-    .select("estado, origen, destino, inactivo")
+    .select("estado, origen, destino, inactivo, grupo_id")
     .eq("id", id)
     .single();
 
@@ -1980,6 +1986,25 @@ export async function reabrirBorrador(id) {
     throw e;
   }
 
+  // Parte agrupada con productos ya asignados por la cola: reabrirla los dejaría
+  // huérfanos. Solo se consulta para partes con grupo (flag OFF / Machado: cero queries).
+  if (cab.grupo_id && capacidades.asignacion) {
+    const { data: asignados, error: errAsig } = await supabase
+      .from("traslados_items")
+      .select("id")
+      .eq("despacho_id", id)
+      .not("asignado_a", "is", null)
+      .limit(1);
+    if (!errAsig && asignados?.length) {
+      const e = new Error(
+        "La parte ya tiene productos asignados a despachadores; ciérrela desde el Monitor",
+      );
+      e.statusCode = 409;
+      e.expose = true;
+      throw e;
+    }
+  }
+
   const ahora = new Date().toISOString();
   const { data, error } = await supabase
     .from(TABLE)
@@ -1988,6 +2013,7 @@ export async function reabrirBorrador(id) {
       disponible_at: null,
       alerta_recoleccion_at: null,
       despachador_id: null,
+      ...(cab.grupo_id ? { grupo_id: null } : {}),
       updated_at: ahora,
     })
     .eq("id", id)
@@ -2192,8 +2218,17 @@ export async function findParteDeGrupo(id) {
 
 /** Ata un despacho a un grupo de publicación (046). Un `Creado` no pierde nada por esto. */
 export async function asignarGrupo(id, grupoId) {
-  const { error } = await supabase.from(TABLE).update({ grupo_id: grupoId }).eq("id", id);
+  // Solo un `Creado` sin grupo: si el despacho cambió de estado o ya tiene grupo entre
+  // medio, no se pisa. @returns {Promise<boolean>} true si se ató.
+  const { data, error } = await supabase
+    .from(TABLE)
+    .update({ grupo_id: grupoId })
+    .eq("id", id)
+    .eq("estado", "Creado")
+    .is("grupo_id", null)
+    .select("id");
   if (error) throw new Error(`Error al asignar el grupo al despacho: ${error.message}`);
+  return (data?.length ?? 0) > 0;
 }
 
 function errorHttp(status, mensaje) {

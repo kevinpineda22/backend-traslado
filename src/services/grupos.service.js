@@ -134,19 +134,31 @@ export async function publicarParcial(borradorId, { itemIds, universo } = {}) {
 }
 
 /**
- * Une un despacho recién finalizado al grupo abierto de su ruta, SIN cerrarlo.
- * Solo se une a un grupo que YA existe (nacido de una publicación parcial): un finalizar
- * sin publicaciones previas queda como el despacho normal de siempre, sin grupo.
+ * Une un despacho recién finalizado al grupo abierto de su ruta, SIN cerrarlo. Si no hay
+ * grupo abierto lo CREA (el llamador ya verificó que la priorización está activa): todo
+ * traslado de Llano con priorización pasa por la cola por usuario, que solo opera sobre
+ * despachos con `grupo_id`. El despacho finalizado es la parte (ya es "Creado", sin dueño,
+ * con `publicado_at`); no hace falta mover filas. La creación es segura ante carreras: el
+ * índice único parcial deja un solo grupo abierto por ruta (ver `obtenerOCrearAbierto`).
  * Best-effort: el despacho ya quedó publicado y funciona sin grupo (es un despacho
  * válido por sí solo), así que si falla (p. ej. 046 sin correr) se deja en el log.
  *
- * @returns {Promise<string|null>} id del grupo, o null si no hay grupo o no se pudo
+ * @returns {Promise<string|null>} id del grupo, o null si no se pudo
  */
 export async function unirAlGrupoAbierto(despacho) {
   try {
-    const grupo = await abiertoVigente({ origen: despacho.origen, destino: despacho.destino });
-    if (!grupo) return null;
-    await DespachoModel.asignarGrupo(despacho.id, grupo.id);
+    const grupo =
+      (await abiertoVigente({ origen: despacho.origen, destino: despacho.destino })) ??
+      (await GrupoModel.obtenerOCrearAbierto({
+        flujo: despacho.flujo,
+        origen: despacho.origen,
+        destino: despacho.destino,
+      }));
+    const atado = await DespachoModel.asignarGrupo(despacho.id, grupo.id);
+    if (!atado) {
+      console.error(`[grupos] ${despacho.id} ya no es un Creado sin grupo: queda legacy`);
+      return null;
+    }
     return grupo.id;
   } catch (err) {
     console.error(`[grupos] no se pudo unir ${despacho.id} al grupo abierto: ${err.message}`);
