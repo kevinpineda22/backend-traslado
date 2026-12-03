@@ -176,6 +176,13 @@ test("GET /:id?resolucion=1 (admin) pide la resolución de cada parte; cualquier
   );
 });
 
+test("GET /:id?sesiones=1 (admin) pide el resumen por despachador; sin el parámetro el servicio recibe lo de siempre", async () => {
+  await correr(Controller.obtener, { params: { id: GRUPO }, query: { sesiones: "1" } });
+  await correr(Controller.obtener, { params: { id: GRUPO }, query: { sesiones: "no" } });
+  assert.deepEqual(llamadas[0].args, [GRUPO, { usuario: undefined, resolucion: false, sesiones: true }]);
+  assert.deepEqual(llamadas[1].args, [GRUPO, { usuario: undefined, resolucion: false }]);
+});
+
 /* ── Cierre administrativo (S4b.5 / S4b.6) ───────────────────────────────── */
 
 const PARTE = "b0000000-0000-4000-8000-000000000001";

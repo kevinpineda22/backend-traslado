@@ -20,17 +20,19 @@ export async function listar(req, res, next) {
 }
 
 /**
- * GET /api/grupos/:id?usuario=correo&resolucion=1
+ * GET /api/grupos/:id?usuario=correo&resolucion=1&sesiones=1
  * Vista agrupada: el grupo, cada parte con su estado, avance y estado SIESA.
  * `resolucion=1` (admin) suma a cada parte viva su `resolucion`: esperando / bloqueada por
  * usuario X / resuelta con cierre pendiente (y el motivo si el cierre automático falló).
+ * `sesiones=1` (admin) suma `sesiones` (por despachador) al grupo y a cada parte.
  * 404 si no existe o la bandera está apagada.
  */
 export async function obtener(req, res, next) {
   try {
     const usuario = req.query.usuario ? String(req.query.usuario) : undefined;
     const resolucion = ["1", "true"].includes(String(req.query.resolucion ?? ""));
-    const data = await GruposService.obtenerGrupo(req.params.id, { usuario, resolucion });
+    const sesiones = ["1", "true"].includes(String(req.query.sesiones ?? ""));
+    const data = await GruposService.obtenerGrupo(req.params.id, { usuario, resolucion, ...(sesiones ? { sesiones } : {}) });
     res.json({ ok: true, data });
   } catch (error) {
     next(error);

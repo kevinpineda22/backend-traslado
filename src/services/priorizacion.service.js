@@ -544,7 +544,7 @@ async function leerEstadoDeResolucion(grupoId, parteIds) {
     ColaModel.leerFilasVivas(parteIds),
     ColaModel.sesionesDelGrupo(grupoId),
   ]);
-  return { filas, estados: Resolucion.estadoPorUsuario(sesiones) };
+  return { filas, sesiones, estados: Resolucion.estadoPorUsuario(sesiones) };
 }
 
 function agruparPorParte(filas) {
@@ -635,12 +635,12 @@ async function evaluarResolucion(grupoId) {
  * @returns {Promise<{resoluciones: Map<string, object|null>, filas: object[]}>} `filas` son
  *   los renglones mínimos de las partes vivas (se reutilizan para la vista del usuario).
  */
-export async function resolucionDePartes(grupoId, despachos) {
+export async function resolucionDePartes(grupoId, despachos, { sesiones: conSesiones = false } = {}) {
   const vivas = vivasDe(despachos);
   const resoluciones = new Map(despachos.map((d) => [d.id, null]));
-  if (vivas.length === 0) return { resoluciones, filas: [] };
+  if (vivas.length === 0) return { resoluciones, filas: [], ...(conSesiones ? { sesiones: { grupo: [], porParte: new Map() } } : {}) };
 
-  const { filas, estados } = await leerEstadoDeResolucion(
+  const { filas, sesiones, estados } = await leerEstadoDeResolucion(
     grupoId,
     vivas.map((d) => d.id),
   );
@@ -688,7 +688,8 @@ export async function resolucionDePartes(grupoId, despachos) {
       mensaje: cierrePendiente ? (bloqueo?.motivo ?? "Resuelta: lista para cerrar.") : Resolucion.mensajeResolucion(r),
     });
   }
-  return { resoluciones, filas };
+  // Resumen por despachador (opt-in): sale de los mismos renglones y sesiones ya leídos.
+  return { resoluciones, filas, ...(conSesiones ? { sesiones: Resolucion.resumenSesiones(sesiones, filas) } : {}) };
 }
 
 /**

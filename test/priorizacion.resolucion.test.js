@@ -448,3 +448,79 @@ test("obtenerGrupo SIN resolucion: las partes no traen la clave y no se leen ses
   assert.equal(v.partes.every((p) => !("resolucion" in p)), true);
   assert.equal(bd.log.some((l) => l.tabla === "traslados_grupo_sesiones"), false);
 });
+
+/* ── Resumen por despachador (`sesiones`, vista del admin) ───────────────── */
+
+test("resumenSesiones: asignados / contados / pendientes por usuario y por parte, con el estado de su sesión", () => {
+  const filas = [
+    contada(P1, "1", "Ana@x.com"),
+    fila(P1, "2", { asignado_a: "ana@x.com" }),
+    fila(P1, "3", { asignado_a: "ana@x.com", cantidad_despachador: 0, motivo: "sin_stock" }),
+    fila(P2, "4", { asignado_a: "ana@x.com" }),
+    fila(P1, "5", { asignado_a: "luis@x.com", agotado: true }),
+    fila(P1, "6"), // en cola: de nadie
+  ];
+  const sesiones = [
+    { usuario: "ana@x.com", estado: "liberada", abierta_at: "2026-11-30T07:00:00Z", cerrada_at: "2026-11-30T07:30:00Z" },
+    { usuario: "Ana@x.com", estado: "activa", abierta_at: "2026-11-30T08:00:00Z", cerrada_at: null },
+    { usuario: "luis@x.com", estado: "terminada", abierta_at: "2026-11-30T08:00:00Z", cerrada_at: "2026-11-30T09:00:00Z" },
+    { usuario: "zoe@x.com", estado: "activa", abierta_at: "2026-11-30T08:30:00Z", cerrada_at: null },
+  ];
+  const r = Resolucion.resumenSesiones(sesiones, filas);
+  assert.deepEqual(r.grupo, [
+    { usuario: "Ana@x.com", estado: "activa", asignados: 4, contados: 2, pendientes: 2, actualizado_at: "2026-11-30T08:00:00Z" },
+    { usuario: "zoe@x.com", estado: "activa", asignados: 0, contados: 0, pendientes: 0, actualizado_at: "2026-11-30T08:30:00Z" },
+    { usuario: "luis@x.com", estado: "terminada", asignados: 1, contados: 1, pendientes: 0, actualizado_at: "2026-11-30T09:00:00Z" },
+  ]);
+  assert.deepEqual(r.porParte.get(P1).map((u) => [u.usuario, u.asignados, u.contados, u.pendientes]), [
+    ["Ana@x.com", 3, 2, 1],
+    ["luis@x.com", 1, 1, 0],
+  ]);
+  assert.deepEqual(r.porParte.get(P2).map((u) => [u.usuario, u.asignados, u.pendientes]), [["Ana@x.com", 1, 1]]);
+});
+
+test("resumenSesiones: un dueño sin sesión conocida aparece con estado null", () => {
+  const r = Resolucion.resumenSesiones([], [fila(P1, "1", { asignado_a: "fantasma@x.com" })]);
+  assert.deepEqual(r.grupo, [
+    { usuario: "fantasma@x.com", estado: null, asignados: 1, contados: 0, pendientes: 1, actualizado_at: null },
+  ]);
+});
+
+test("obtenerGrupo con `sesiones`: trae sesiones del grupo y de cada parte con UNA lectura de renglones y UNA de sesiones", async () => {
+  bd.tablas.traslados_items.push(contada(P1, "1", "ana@x.com"), fila(P1, "2", { asignado_a: "ana@x.com" }), fila(P2, "3", { asignado_a: "luis@x.com" }));
+  bd.tablas.traslados_grupo_sesiones.push(sesion("ana@x.com", "activa"), sesion("luis@x.com", "terminada"));
+  const lecturas = [];
+  const desde = bd.supabase.from.bind(bd.supabase);
+  const antes = bd.supabase.from;
+  bd.supabase.from = (t) => {
+    lecturas.push(t);
+    return desde(t);
+  };
+  let v;
+  try {
+    v = await GruposService.obtenerGrupo(GRUPO, { sesiones: true });
+  } finally {
+    bd.supabase.from = antes;
+  }
+  assert.equal(lecturas.filter((t) => t === "traslados_items").length, 1);
+  assert.equal(lecturas.filter((t) => t === "traslados_grupo_sesiones").length, 1);
+  assert.deepEqual(v.sesiones.map((s) => [s.usuario, s.estado, s.asignados, s.contados, s.pendientes]), [
+    ["ana@x.com", "activa", 2, 1, 1],
+    ["luis@x.com", "terminada", 1, 0, 1],
+  ]);
+  const p1 = v.partes.find((p) => p.id === P1);
+  assert.deepEqual(p1.sesiones.map((s) => s.usuario), ["ana@x.com"]);
+  assert.equal(p1.resolucion, undefined, "sin `resolucion` no se agrega la resolución");
+  assert.deepEqual(v.partes.find((p) => p.id === P3).sesiones, []);
+});
+
+test("obtenerGrupo sin `sesiones` (callers actuales): la respuesta no cambia y no lee de más", async () => {
+  bd.tablas.traslados_items.push(fila(P1, "1", { asignado_a: "ana@x.com" }));
+  bd.tablas.traslados_grupo_sesiones.push(sesion("ana@x.com", "activa"));
+  const base = await GruposService.obtenerGrupo(GRUPO, {});
+  assert.equal("sesiones" in base, false);
+  assert.equal(base.partes.every((p) => !("sesiones" in p)), true);
+  const conRes = await GruposService.obtenerGrupo(GRUPO, { resolucion: true });
+  assert.equal("sesiones" in conRes, false);
+  assert.equal(conRes.partes.every((p) => !("sesiones" in p)), true);
+});

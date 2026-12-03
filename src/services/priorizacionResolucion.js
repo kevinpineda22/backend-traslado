@@ -122,3 +122,64 @@ export function tieneAtencion(filas, estados) {
   const clasificables = usuariosClasificables(estados);
   return filas.some((f) => !DespachoModel.esMovibleAParte2(f) || esDeClasificable(f, clasificables));
 }
+
+/**
+ * Resumen por usuario de lo que cada despachador lleva hecho (vista del admin, opt-in).
+ * Solo lectura y sin consultas: usa los renglones y las sesiones que la resolución ya leyó.
+ *
+ * Por usuario (sesión más reciente): `estado` (activa | terminada | liberada | null si tiene
+ * renglones pero ninguna sesión), `asignados` (renglones suyos), `contados` (resueltos: con
+ * cantidad, motivo o agotado, el inverso de `esMovibleAParte2`), `pendientes` y
+ * `actualizado_at` (cierre de la sesión, o su apertura si sigue abierta).
+ *
+ * @param {{usuario: string, estado: string, abierta_at?: string, cerrada_at?: string|null}[]} sesiones
+ * @param {object[]} filas - renglones de las partes vivas (`despacho_id`, `asignado_a`, ...)
+ * @returns {{grupo: object[], porParte: Map<string, object[]>}}
+ */
+export function resumenSesiones(sesiones, filas) {
+  const ultima = new Map();
+  for (const s of sesiones || []) {
+    const clave = normalizar(s.usuario);
+    if (!clave) continue;
+    const previa = ultima.get(clave);
+    if (!previa || esSesionMasReciente(s, previa)) ultima.set(clave, s);
+  }
+  const ORDEN = { activa: 0, terminada: 1, liberada: 2 };
+  const contar = (acum, f) => {
+    const clave = normalizar(f.asignado_a);
+    const c = acum.get(clave) ?? { nombre: String(f.asignado_a).trim(), asignados: 0, contados: 0 };
+    c.asignados += 1;
+    if (!DespachoModel.esMovibleAParte2(f)) c.contados += 1;
+    acum.set(clave, c);
+  };
+  const armar = (clave, c) => {
+    const s = ultima.get(clave);
+    return {
+      usuario: s ? String(s.usuario).trim() : c.nombre,
+      estado: s?.estado ?? null,
+      asignados: c.asignados,
+      contados: c.contados,
+      pendientes: c.asignados - c.contados,
+      actualizado_at: s ? (s.cerrada_at ?? s.abierta_at ?? null) : null,
+    };
+  };
+  const ordenar = (a, b) =>
+    (ORDEN[a.estado] ?? 3) - (ORDEN[b.estado] ?? 3) || a.usuario.localeCompare(b.usuario);
+
+  const total = new Map();
+  const partes = new Map();
+  for (const f of filas || []) {
+    if (!f.asignado_a || !normalizar(f.asignado_a)) continue;
+    contar(total, f);
+    if (!partes.has(f.despacho_id)) partes.set(f.despacho_id, new Map());
+    contar(partes.get(f.despacho_id), f);
+  }
+  const vacio = { nombre: "", asignados: 0, contados: 0 };
+  const grupo = new Set([...ultima.keys(), ...total.keys()]);
+  return {
+    grupo: [...grupo].map((k) => armar(k, total.get(k) ?? { ...vacio, nombre: ultima.get(k).usuario.trim() })).sort(ordenar),
+    porParte: new Map(
+      [...partes].map(([id, acum]) => [id, [...acum].map(([k, c]) => armar(k, c)).sort(ordenar)]),
+    ),
+  };
+}
