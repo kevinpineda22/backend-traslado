@@ -22,11 +22,10 @@ export const MOTIVOS_CON_NOTA = ["en_custodia"];
 
 /**
  * Motivos que solo existen para ciertas bodegas de ORIGEN. Un motivo que no está
- * acá vale para todas. "En custodia" es solo de Principal Copacabana / Plaza.
+ * acá vale para todas. "En custodia" vale para todas las bodegas (antes era
+ * solo de Plaza / PV001; negocio lo amplió).
  */
-export const MOTIVOS_SOLO_ORIGEN = {
-  en_custodia: ["PV001"],
-};
+export const MOTIVOS_SOLO_ORIGEN = {};
 
 /** ¿Se puede usar este motivo en un despacho que sale de `origen`? */
 export function motivoPermitidoEnOrigen(motivo, origen) {
