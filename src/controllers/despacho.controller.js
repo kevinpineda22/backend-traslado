@@ -66,9 +66,61 @@ export async function itemsActivos(_req, res, next) {
   }
 }
 
+/**
+ * `estado` admite uno (`estado=Creado`), varios repetidos (`estado=a&estado=b`,
+ * `estado[]=a`) o una lista con comas (`estado=a,b`). Uno solo sale como string
+ * (igual que antes); varios, como arreglo para `.in()`.
+ */
+export function parsearEstados(raw) {
+  if (raw == null) return undefined;
+  const lista = (Array.isArray(raw) ? raw : [raw])
+    .flatMap((v) => String(v).split(","))
+    .map((v) => v.trim())
+    .filter(Boolean);
+  if (!lista.length) return undefined;
+  return lista.length === 1 ? lista[0] : lista;
+}
+
+const CAMPOS_FECHA = ["created_at", "updated_at"];
+
+/**
+ * Ventana y paginación opcionales de la lista. Devuelve `{ error }` si algo viene
+ * mal formado: un `desde` ignorado en silencio devolvería TODO el historial (el
+ * caso caro que el parámetro existe para evitar).
+ */
+export function parsearVentana({ desde, hasta, fecha_campo, limit, offset }) {
+  const out = {};
+  for (const [nombre, v] of [["desde", desde], ["hasta", hasta]]) {
+    if (v == null || v === "") continue;
+    const t = Date.parse(String(v));
+    if (Number.isNaN(t)) return { error: `${nombre} no es una fecha válida (ISO 8601)` };
+    out[nombre] = new Date(t).toISOString();
+  }
+  if (fecha_campo != null && fecha_campo !== "") {
+    if (!CAMPOS_FECHA.includes(fecha_campo)) {
+      return { error: `fecha_campo debe ser uno de: ${CAMPOS_FECHA.join(", ")}` };
+    }
+    out.fecha_campo = fecha_campo;
+  }
+  if (limit != null && limit !== "") {
+    const n = Number(limit);
+    if (!Number.isInteger(n) || n < 1 || n > 1000) return { error: "limit debe ser un entero entre 1 y 1000" };
+    out.limit = n;
+  }
+  if (offset != null && offset !== "") {
+    const n = Number(offset);
+    if (!Number.isInteger(n) || n < 0) return { error: "offset debe ser un entero >= 0" };
+    out.offset = n;
+  }
+  return out;
+}
+
 export async function listar(req, res, next) {
   try {
-    const { estado, despachador_id, sin_asignar, resumen, incluir_inactivos, sede_de } = req.query;
+    const { despachador_id, sin_asignar, resumen, incluir_inactivos, solo_inactivos, sede_de } = req.query;
+
+    const ventana = parsearVentana(req.query);
+    if (ventana.error) return res.status(400).json({ ok: false, error: ventana.error });
 
     // `sede_de` es un CORREO, no una sede: el panel dice quién pregunta y el
     // servidor resuelve qué bodega le corresponde. Aceptar la sede directamente
@@ -77,13 +129,17 @@ export async function listar(req, res, next) {
     const sedeOrigen = sede_de ? await DespachadorModel.sedeDe(sede_de) : null;
 
     const filters = {
-      estado,
+      estado: parsearEstados(req.query.estado),
       despachador_id,
       sin_asignar,
       sede_origen: sedeOrigen,
       // Los inactivos se ocultan por defecto (ver Despacho.model). El monitor del
       // admin puede pedirlos explícitamente para ver el panorama completo.
       incluir_inactivos: incluir_inactivos === "true",
+      // Solo los inactivos (pestaña "Inactivos" del monitor): evita traer también
+      // todo el historial activo para filtrarlo en el navegador.
+      ...(solo_inactivos === "true" && { inactivo: true }),
+      ...ventana,
     };
 
     if (resumen === "true") {

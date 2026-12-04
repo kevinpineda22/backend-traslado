@@ -1,6 +1,7 @@
 import { supabase } from "../config/supabase.js";
 import * as ConteoModel from "./RecepcionConteo.model.js";
 import * as ColaModel from "./Cola.model.js";
+import { leerPorIds } from "../services/lecturaPaginada.js";
 
 const TABLE = "traslados_despachos";
 
@@ -35,6 +36,32 @@ function aplicarFiltroInactivo(query, filters = {}) {
   if (filters.inactivo === true) return query.eq("inactivo", true);
   if (filters.incluir_inactivos === true) return query;
   return query.eq("inactivo", false);
+}
+
+/**
+ * Ventana de fechas y paginación de la lista (aditivo: sin estos filtros no hace nada).
+ *
+ * `desde` (incluido) y `hasta` (excluido) acotan `fecha_campo` — `created_at` por
+ * defecto, o `updated_at` para "lo que se movió en este rango" (los finalizados:
+ * un traslado creado hace 10 días y cerrado ayer cuenta como reciente).
+ * `limit`/`offset` pagan el historial: con ellos el orden desempata por `id`, o
+ * las páginas se pisarían entre filas con el mismo `created_at`.
+ */
+function aplicarVentana(query, filters = {}) {
+  const campo = filters.fecha_campo === "updated_at" ? "updated_at" : "created_at";
+  if (filters.desde) query = query.gte(campo, filters.desde);
+  if (filters.hasta) query = query.lt(campo, filters.hasta);
+  return query;
+}
+
+function ordenarYPaginar(query, filters = {}) {
+  query = query.order("created_at", { ascending: false });
+  const limit = Number(filters.limit);
+  if (Number.isInteger(limit) && limit > 0) {
+    const offset = Math.max(0, Number(filters.offset) || 0);
+    query = query.order("id", { ascending: false }).range(offset, offset + limit - 1);
+  }
+  return query;
 }
 
 /**
@@ -110,8 +137,9 @@ export async function findAll(filters = {}) {
     query = query.eq("despachador_id", filters.despachador_id);
   }
   if (filters.admin_id) query = query.eq("admin_id", filters.admin_id);
+  query = aplicarVentana(query, filters);
 
-  const { data, error } = await query.order("created_at", { ascending: false });
+  const { data, error } = await ordenarYPaginar(query, filters);
 
   if (error) throw new Error(`Error al listar despachos: ${error.message}`);
   return data;
@@ -1497,8 +1525,9 @@ export async function findAllWithResumen(filters = {}) {
     query = query.eq("despachador_id", filters.despachador_id);
   }
   if (filters.admin_id) query = query.eq("admin_id", filters.admin_id);
+  query = aplicarVentana(query, filters);
 
-  const { data: despachos, error } = await query.order("created_at", { ascending: false });
+  const { data: despachos, error } = await ordenarYPaginar(query, filters);
   if (error) throw new Error(`Error al listar despachos: ${error.message}`);
   if (!despachos?.length) return [];
 
@@ -1520,23 +1549,23 @@ export async function findAllWithResumen(filters = {}) {
   // unos renglones salían dos veces y otros ninguna, y el "completos/total" de la
   // tarjeta bailaba de un número a otro sin que nadie tocara el traslado. Es el
   // mismo bug que tuvo la paginación de Connekta (CONTEXTO-Y-PENDIENTES §4.1).
+  //
+  // LECTURA EN PARALELO. Con el historial completo son ~40 páginas de 1000 filas:
+  // en serie eran ~40 viajes uno tras otro (~15 s). Ahora los ids se parten en
+  // bloques de 100 (URL acotada) y las páginas salen en tandas, con un tope global
+  // de 6 consultas simultáneas (ver services/lecturaPaginada). El resultado se
+  // agrega por despacho, así que el orden entre bloques no cambia ningún número.
   const ids = despachos.map((d) => d.id);
-  const PAGINA = 1000;
-  const items = [];
-  for (let desde = 0; ; desde += PAGINA) {
+  const items = await leerPorIds(ids, async (bloque, desde, hasta) => {
     const { data, error: errItems } = await supabase
       .from("traslados_items")
       .select("id, despacho_id, cantidad_despachador, agotado, cantidad_admin, motivo, siesa_omitido")
-      .in("despacho_id", ids)
+      .in("despacho_id", bloque)
       .order("id", { ascending: true })
-      .range(desde, desde + PAGINA - 1);
-
+      .range(desde, hasta);
     if (errItems) throw new Error(`Error al obtener resumen de items: ${errItems.message}`);
-    if (!data?.length) break;
-    items.push(...data);
-    // Una página incompleta es la última: evita una consulta de más por cada lista.
-    if (data.length < PAGINA) break;
-  }
+    return data;
+  });
 
   // 3. Armar resumen por despacho
   //
@@ -1659,11 +1688,19 @@ async function avanceRecepcion(despachos, items) {
   // Canastillas recibidas (038): "2 de 5" dice más que el conteo de productos
   // cuando el camión se descarga canastilla por canastilla.
   try {
-    const { data: canastillas } = await supabase
-      .from("traslados_contenedores")
-      .select("despacho_id, recepcion_estado")
-      .in("despacho_id", ids);
-    for (const c of canastillas || []) {
+    // Todo o nada: si un bloque falla, `leerPorIds` lanza y el catch de abajo descarta
+    // el conteo entero (mejor sin canastillas que con un número parcial).
+    const canastillas = await leerPorIds(ids, async (bloque, desde, hasta) => {
+      const { data, error } = await supabase
+        .from("traslados_contenedores")
+        .select("despacho_id, recepcion_estado")
+        .in("despacho_id", bloque)
+        .order("id", { ascending: true })
+        .range(desde, hasta);
+      if (error) throw new Error(`Error al leer las canastillas: ${error.message}`);
+      return data;
+    });
+    for (const c of canastillas) {
       const s = salida[c.despacho_id];
       if (!s) continue;
       s.canastillas = (s.canastillas || 0) + 1;

@@ -1,4 +1,5 @@
 import { supabase } from "../config/supabase.js";
+import { leerPorIds } from "../services/lecturaPaginada.js";
 
 /* =============================================
    CONTEO EN CURSO DEL AUDITOR (migración 036)
@@ -74,21 +75,16 @@ export async function listarPorDespacho(despachoId) {
  */
 export async function listarResumenPorDespachos(ids) {
   if (!ids?.length) return [];
-  const PAGINA = 1000;
-  const filas = [];
-  for (let desde = 0; ; desde += PAGINA) {
+  return leerPorIds(ids, async (bloque, desde, hasta) => {
     const { data, error } = await supabase
       .from(TABLE)
       .select("despacho_id, item_id, cantidad, no_recibido, contado_por")
-      .in("despacho_id", ids)
+      .in("despacho_id", bloque)
       .order("id", { ascending: true })
-      .range(desde, desde + PAGINA - 1);
+      .range(desde, hasta);
     if (error) throw new Error(`Error al leer el avance de recepción: ${error.message}`);
-    if (!data?.length) break;
-    filas.push(...data);
-    if (data.length < PAGINA) break;
-  }
-  return filas;
+    return data;
+  });
 }
 
 /**
