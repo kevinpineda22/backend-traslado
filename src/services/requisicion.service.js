@@ -27,6 +27,13 @@ import {
   consultaConfigurada,
 } from "./siesaTransito.consulta.js";
 import { enviarInciertoSiesa } from "./notificacionesTraslado.service.js";
+import {
+  lockEnvioTtlS,
+  AJUSTE_COSTO_MS,
+  timeoutConectorMs,
+  presupuestoEnvioMs,
+  cronInicioMaxMs,
+} from "../config/siesaTiempos.js";
 
 /* =============================================
    Orquestación del envío de requisiciones a SIESA
@@ -50,7 +57,10 @@ import { enviarInciertoSiesa } from "./notificacionesTraslado.service.js";
 
 const TABLE = "traslados_despachos";
 const MAX_INTENTOS = Number(process.env.SIESA_REQUISICION_MAX_INTENTOS) || 5;
-const LOCK_TTL_S = 120;
+// El TTL del lock (lockEnvioTtlS(), mín. 600 s) se DERIVA del presupuesto de envío: el
+// lock NO se renueva y tiene que durar más que el peor envío posible. Un proceso caído
+// bloquea el despacho a lo sumo ese tiempo (el cron corre cada 10 min). Ver
+// config/siesaTiempos.js.
 // Tope del historial de intentos que se guarda por despacho. No crece sin límite.
 const MAX_LOG_INTENTOS = 50;
 
@@ -309,10 +319,23 @@ const omitidosLog = (despacho) => {
   return e.revertido ? { omitidos_revertidos: e.lista } : { omitidos: e.lista };
 };
 
-/** Tiempo máximo (ms) del intento para seguir con otra ronda: el lock dura 120 s y el POST hasta 60 s. */
-const maxMsParaOtraRonda = () => {
-  const v = Number(process.env.SIESA_OMISION_MAX_MS);
-  return Number.isFinite(v) ? v : 60_000;
+/**
+ * ¿Un paso que puede tardar `costoMs` cabe en lo que queda del presupuesto del envío?
+ * `inicio` es el instante en que se tomó el lock.
+ */
+const cabeEnPresupuesto = (inicio, costoMs) => Date.now() - inicio + costoMs <= presupuestoEnvioMs();
+
+/**
+ * ¿Cabe otra ronda de omisión? La ronda es un POST (hasta `timeoutConectorMs()`).
+ * SIESA_OMISION_MAX_MS, si es un número > 0, solo puede ACHICAR el tiempo máximo
+ * transcurrido (tope: presupuesto - timeout); vacío, inválido o <= 0 se ignora.
+ */
+const omisionCabe = (inicio) => {
+  if (!cabeEnPresupuesto(inicio, timeoutConectorMs())) return false;
+  const crudo = process.env.SIESA_OMISION_MAX_MS;
+  const v = crudo == null || String(crudo).trim() === "" ? NaN : Number(crudo);
+  if (!Number.isFinite(v) || v <= 0) return true;
+  return Date.now() - inicio <= Math.min(v, presupuestoEnvioMs() - timeoutConectorMs());
 };
 
 /**
@@ -554,11 +577,11 @@ async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste:
     if (rechazados) {
       const codigos = rechazados.map((r) => (r.unidad ? `${r.codigo} (${r.unidad})` : r.codigo));
       const veredicto = evaluarOmision(despacho, rechazados);
-      // El lock del despacho dura 120 s y cada POST puede tardar hasta 60 s, y el
-      // lock no se renueva: pasado el límite no se abre otra ronda, para no seguir
+      // El lock no se renueva y cada POST puede tardar hasta `timeoutConectorMs()`:
+      // si otra ronda no cabe en el presupuesto del envío no se abre, para no seguir
       // escribiendo al ERP con el lock vencido (otra instancia podría haberlo tomado).
       const transcurrido = Date.now() - estado.inicio;
-      if (veredicto.ok && transcurrido > maxMsParaOtraRonda()) {
+      if (veredicto.ok && !omisionCabe(estado.inicio)) {
         veredicto.ok = false;
         veredicto.detalle = `el intento lleva ${Math.round(transcurrido / 1000)} s y el lock no se renueva`;
       }
@@ -630,6 +653,27 @@ async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste:
       );
     }
 
+    // Presupuesto: el ajuste (hasta AJUSTE_TIMEOUT_MS) y el reintento de la salida
+    // (hasta el timeout del conector) deben caber COMPLETOS, o el lock podría vencer
+    // con un write al ERP en vuelo. Si no caben se sube el rechazo original: SIESA no
+    // procesó la salida, así que queda 'pendiente' y el próximo cron lo retoma.
+    // El ajuste cuesta 2 × AJUSTE_TIMEOUT_MS (getDatosItems es un GET a Connekta y luego el POST).
+    // Sí consume el intento (no hay bucle infinito); el mensaje explica por qué no se ajustó.
+    if (!cabeEnPresupuesto(estado.inicio, AJUSTE_COSTO_MS + timeoutConectorMs())) {
+      const seg = Math.round((Date.now() - estado.inicio) / 1000);
+      console.warn(
+        `[requisicion] despacho ${despacho.id}: ajuste automático OMITIDO POR TIEMPO — SIESA tardó ${seg} s ` +
+          "en rechazar y no caben ajuste + reintento en el presupuesto. Queda pendiente.",
+      );
+      throw conSiesaData(
+        new Error(
+          `SIESA tardó ${seg} s en rechazar; no alcanzó el tiempo para el ajuste automático en este intento. ` +
+            `Rechazo original: ${err.message}`,
+        ),
+        err,
+      );
+    }
+
     let aj;
     try {
       aj = await importarAjuste(despacho, faltantes);
@@ -661,6 +705,24 @@ async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste:
       }; ${itemsTxt}). Reintentando el traslado.`,
     );
 
+    // El ajuste ya quedó 'hecho'. Si el reintento de la salida ya no cabe en el presupuesto
+    // se corta acá: SIESA rechazó la salida (no se creó nada), así que queda 'pendiente' y
+    // la próxima corrida manda la salida SIN re-ajustar (ver `siesa_ajuste_estado`).
+    if (!cabeEnPresupuesto(estado.inicio, timeoutConectorMs())) {
+      const seg = Math.round((Date.now() - estado.inicio) / 1000);
+      console.warn(
+        `[requisicion] despacho ${despacho.id}: ajuste hecho pero el reintento de la salida no cabe en el ` +
+          `presupuesto (${seg} s). Queda pendiente; no se re-ajusta.`,
+      );
+      throw conSiesaData(
+        new Error(
+          `El ajuste quedó hecho pero tras ${seg} s no alcanzó el tiempo para reenviar la salida en este intento; ` +
+            `se reenviará en la próxima corrida sin re-ajustar. Rechazo original: ${err.message}`,
+        ),
+        err,
+      );
+    }
+
     // Reintento único: si vuelve a fallar, cae al catch de enviarRequisicion (salvo
     // que el nuevo rechazo sea de un ÍTEM, que se maneja arriba).
     return await enviarSalidaConAjuste(despacho, { ...estado, trasAjuste: true });
@@ -683,7 +745,7 @@ async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste:
  *
  * @param {object} despacho - cabecera + items (recién leído de la BD)
  */
-async function enviarTransito(despacho) {
+async function enviarTransito(despacho, inicio = Date.now()) {
   // IDEMPOTENCIA ANCLADA EN LA HORA DE ACEPTACIÓN, NO EN EL CONSECUTIVO.
   //
   // El bug que duplicaba inventario: SIESA aceptaba la salida (movía inventario)
@@ -741,7 +803,7 @@ async function enviarTransito(despacho) {
   if (!salidaYaEnviada) {
     let salida;
     try {
-      salida = await enviarSalidaConAjuste(despacho);
+      salida = await enviarSalidaConAjuste(despacho, { rondas: 0, trasAjuste: false, inicio });
     } catch (e) {
       if (!e.fase) e.fase = "salida";
       throw e;
@@ -1157,9 +1219,12 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
 
   // Defensa 2: un solo enviador a la vez para este despacho, entre instancias.
   const lock = lockDe(id);
-  if (!(await tomarLock(lock, LOCK_TTL_S, "envio-requisicion"))) {
+  if (!(await tomarLock(lock, lockEnvioTtlS(), "envio-requisicion"))) {
     return { estado: "omitido", motivo: "otro envío en curso" };
   }
+  // El presupuesto de tiempo corre desde acá: la lectura, la reserva y la consulta
+  // `existeSalida` también gastan lock.
+  const inicioEnvio = Date.now();
 
   try {
     // Releemos SIEMPRE de la BD: quien nos llamó pudo traer un objeto viejo, y
@@ -1234,7 +1299,7 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
     if (!reservado) return { estado: "omitido", motivo: "ya enviado (carrera)" };
 
     try {
-      const r = await enviarTransito(despacho);
+      const r = await enviarTransito(despacho, inicioEnvio);
       const ahora = new Date().toISOString();
 
       if (r.vacio) {
@@ -1421,7 +1486,7 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
  *
  * @param {number} limite - cuántas procesar por corrida
  */
-export async function reintentarPendientes(limite = 20) {
+export async function reintentarPendientes(limite = 20, { ahora = Date.now } = {}) {
   const { data, error } = await supabase
     .from(TABLE)
     .select("id")
@@ -1434,19 +1499,33 @@ export async function reintentarPendientes(limite = 20) {
     .limit(limite);
 
   if (error) throw new Error(`Error al listar requisiciones pendientes: ${error.message}`);
-  if (!data?.length) return { procesados: 0, enviados: 0, resultados: [] };
+  if (!data?.length) return { procesados: 0, enviados: 0, omitidosPorTiempo: 0, resultados: [] };
 
   // En SERIE, no en paralelo: SIESA ya nos tiró deadlocks por concurrencia con
   // el snapshot, y acá cada request ESCRIBE. No hay ningún apuro que justifique
   // el riesgo — son 20 documentos, no 77 páginas.
+  //
+  // Presupuesto de la corrida: Vercel corta la función a ~300 s y un envío puede
+  // tardar hasta `presupuestoEnvioMs()`. Pasado `cronInicioMaxMs()` no se INICIA
+  // otro: los que faltan siguen 'pendiente' y los toma la corrida siguiente.
+  const inicioCorrida = ahora();
   const resultados = [];
+  let omitidosPorTiempo = 0;
   for (const { id } of data) {
+    // El primer envío de la corrida siempre arranca; los demás, solo si caben (ver cronInicioMaxMs).
+    if (resultados.length > 0 && ahora() - inicioCorrida > cronInicioMaxMs()) {
+      omitidosPorTiempo += 1;
+      continue;
+    }
     resultados.push({ id, ...(await enviarRequisicion(id)) });
   }
 
   const enviados = resultados.filter((r) => r.estado === "enviado").length;
-  console.log(`[requisicion] reintento: ${enviados}/${resultados.length} enviados`);
-  return { procesados: resultados.length, enviados, resultados };
+  console.log(
+    `[requisicion] reintento: ${enviados}/${resultados.length} enviados` +
+      (omitidosPorTiempo ? ` (${omitidosPorTiempo} quedan para la próxima corrida por tiempo)` : ""),
+  );
+  return { procesados: resultados.length, enviados, omitidosPorTiempo, resultados };
 }
 
 /* =============================================
@@ -1478,7 +1557,7 @@ export async function reintentarPendientes(limite = 20) {
      salida duplicada   → tampoco se toca: hay que elegir un consecutivo para que
                           la entrada lo referencie y eso no se adivina.
 
-   LA GRACIA existe porque la carrera es real: el timeout se corta a los 60 s y
+   LA GRACIA existe porque la carrera es real: el timeout se corta (120 s por defecto) y
    SIESA puede seguir grabando después. Leer el ERP demasiado pronto devolvería
    "no está" sobre algo que está por estar. Se espera antes de mirar.
    ============================================= */

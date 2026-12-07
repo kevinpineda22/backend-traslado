@@ -3,6 +3,7 @@ import "dotenv/config";
 import { centroOperacionDeSede } from "../config/flujos.js";
 import { fechaCompacta } from "../config/tiempo.js";
 import { sandboxOn } from "../config/sandbox.js";
+import { timeoutConectorMs } from "../config/siesaTiempos.js";
 import { unidadSiesa } from "./siesaUnidad.js";
 
 /* =============================================
@@ -602,7 +603,8 @@ async function postConector(payload) {
         conniToken: cfg.token(),
         "Content-Type": "application/json",
       },
-      timeout: 60_000,
+      // El conector tarda >60 s con documentos grandes (350-620 líneas). Ver siesaTiempos.js.
+      timeout: timeoutConectorMs(),
       validateStatus: () => true,
     })
     .then(({ data, status }) => ({ data, status }));

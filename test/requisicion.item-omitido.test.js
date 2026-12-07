@@ -511,15 +511,25 @@ test("las marcas manuales y las de intentos anteriores no se tocan al revertir",
 
 /* ─── Tiempo y verificación de la escritura ─── */
 
-test("LOCK: pasado el límite de tiempo no se abre otra ronda", async () => {
-  process.env.SIESA_OMISION_MAX_MS = "-1";
-  impl.rechazar = itemsMalos([cod(1)]);
+test("LOCK: si otra ronda no cabe en el presupuesto del envío no se abre", async () => {
+  // El rechazo "tarda" 160 s (reloj simulado): 160 s + POST de 120 s > presupuesto de 270 s.
+  // (Antes se forzaba con SIESA_OMISION_MAX_MS=-1; un valor <= 0 ahora se ignora.)
+  mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const malos = itemsMalos([cod(1)]);
+  impl.rechazar = (payload, n) => {
+    mock.timers.tick(160_000);
+    return malos(payload, n);
+  };
 
-  const r = await enviarRequisicion("D1");
+  try {
+    const r = await enviarRequisicion("D1");
 
-  assert.equal(r.estado, "pendiente");
-  assert.equal(calls.salida, 1, "no se reenvía con el lock por vencer");
-  assert.equal(calls.itemUpdates.length, 0);
+    assert.equal(r.estado, "pendiente");
+    assert.equal(calls.salida, 1, "no se reenvía con el lock por vencer");
+    assert.equal(calls.itemUpdates.length, 0);
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("UPDATE que no toca ninguna fila → falla como siempre y no queda nada marcado", async () => {
