@@ -455,11 +455,32 @@ test("finalizar con la bandera ON une el despacho al grupo abierto y NO lo cierr
   assert.equal(grupos().length, 1);
 });
 
-test("W2: finalizar SIN publicaciones previas no crea grupo: queda como despacho normal", async () => {
-  sembrar({ items: 2 });
-  await DespachoService.finalizarListado(BORRADOR, null, {});
+test("finalizar SIN publicaciones previas (bandera ON) crea el grupo y la parte entra a la cola", async () => {
+  sembrar({ items: 3 });
+  const r = await DespachoService.finalizarListado(BORRADOR, null, {});
+  assert.equal(grupos().length, 1);
+  assert.equal(grupos()[0].estado, "abierto");
+  const fin = despachos().find((d) => d.id === BORRADOR);
+  assert.equal(fin.estado, "Creado");
+  assert.equal(fin.grupo_id, grupos()[0].id);
+  // La respuesta sigue siendo el despacho (aditivo: ahora con grupo_id).
+  assert.equal(r.id, BORRADOR);
+  assert.equal(r.grupo_id, grupos()[0].id);
+  // Ningún borrador queda vivo y las filas siguen en el mismo despacho.
+  assert.equal(despachos().filter((d) => d.estado === "Borrador").length, 0);
+});
+
+test("finalizar con el listado vacío: 422 y NO crea grupo", async () => {
+  sembrar({ items: 0 });
+  await assert.rejects(() => DespachoService.finalizarListado(BORRADOR, null, {}), { statusCode: 422 });
   assert.equal(grupos().length, 0);
-  assert.equal(Object.hasOwn(despachos().find((d) => d.id === BORRADOR), "grupo_id"), false);
+});
+
+test("finalizar: ítems sin bucket (anteriores a la activación) también quedan agrupados", async () => {
+  sembrar({ items: 2 });
+  for (const it of bd.tablas.traslados_items) delete it.bucket;
+  await DespachoService.finalizarListado(BORRADOR, null, {});
+  assert.equal(despachos().find((d) => d.id === BORRADOR).grupo_id, grupos()[0].id);
 });
 
 test("finalizar con la bandera OFF: sin grupo y sin tocar la tabla de grupos", async () => {
@@ -492,6 +513,73 @@ test("finalizar es best-effort con el grupo: si 046 no está aplicada igual se p
       : undefined;
   const r = await DespachoService.finalizarListado(BORRADOR, null, {});
   assert.equal(r.estado, "Creado");
+});
+
+const DESPACHADOR = "d0000000-0000-4000-8000-000000000001";
+
+test("finalizar con despachadorId y priorización activa: parte agrupada y SIN dueño", async () => {
+  sembrar({ items: 2 });
+  await DespachoService.finalizarListado(BORRADOR, DESPACHADOR, {});
+  const fin = despachos().find((d) => d.id === BORRADOR);
+  assert.equal(fin.grupo_id, grupos()[0].id);
+  assert.equal(fin.despachador_id, null);
+});
+
+test("finalizar con despachadorId y bandera OFF: conserva el despachador como antes", async () => {
+  configPriorizacion = { ...configPriorizacion, activa: false };
+  sembrar({ items: 2 });
+  await DespachoService.finalizarListado(BORRADOR, DESPACHADOR, {});
+  assert.equal(despachos().find((d) => d.id === BORRADOR).despachador_id, DESPACHADOR);
+});
+
+test("finalizar con despachadorId en Machado: conserva el despachador", async () => {
+  sembrar({ items: 2, destino: MACHADO });
+  await DespachoService.finalizarListado(BORRADOR, DESPACHADOR, {});
+  assert.equal(despachos().find((d) => d.id === BORRADOR).despachador_id, DESPACHADOR);
+});
+
+test("asignarGrupo: no pisa un despacho que ya tiene grupo ni uno que no es Creado", async () => {
+  sembrar({ items: 1, estado: "Creado" });
+  despachos()[0].grupo_id = "g-previo";
+  assert.equal(await DespachoModel.asignarGrupo(BORRADOR, "g-nuevo"), false);
+  assert.equal(despachos()[0].grupo_id, "g-previo");
+  despachos()[0].grupo_id = null;
+  despachos()[0].estado = "En_recoleccion";
+  assert.equal(await DespachoModel.asignarGrupo(BORRADOR, "g-nuevo"), false);
+  assert.equal(despachos()[0].grupo_id, null);
+  despachos()[0].estado = "Creado";
+  assert.equal(await DespachoModel.asignarGrupo(BORRADOR, "g-nuevo"), true);
+  assert.equal(despachos()[0].grupo_id, "g-nuevo");
+});
+
+test("unirAlGrupoAbierto devuelve null si el despacho ya no es un Creado sin grupo", async () => {
+  sembrar({ items: 1, estado: "Creado" });
+  despachos()[0].grupo_id = "g-previo";
+  assert.equal(await GruposService.unirAlGrupoAbierto(despachos()[0]), null);
+  assert.equal(despachos()[0].grupo_id, "g-previo");
+});
+
+test("reabrir una parte agrupada limpia grupo_id", async () => {
+  sembrar({ items: 2, estado: "Creado" });
+  despachos()[0].grupo_id = "g1";
+  const r = await DespachoService.reabrirListado(BORRADOR);
+  assert.equal(r.estado, "Borrador");
+  assert.equal(despachos()[0].grupo_id, null);
+});
+
+test("reabrir una parte agrupada con productos asignados: 409 y no cambia nada", async () => {
+  sembrar({ items: 2, estado: "Creado" });
+  despachos()[0].grupo_id = "g1";
+  items()[0].asignado_a = "sesion-1";
+  await rechaza(DespachoService.reabrirListado(BORRADOR), 409);
+  assert.equal(despachos()[0].estado, "Creado");
+  assert.equal(despachos()[0].grupo_id, "g1");
+});
+
+test("reabrir un despacho sin grupo: no consulta ítems ni escribe grupo_id", async () => {
+  sembrar({ items: 2, estado: "Creado" });
+  await DespachoService.reabrirListado(BORRADOR);
+  assert.equal(Object.hasOwn(despachos()[0], "grupo_id"), false);
 });
 
 /* ── Vista agrupada ──────────────────────────────────────────────────────── */
@@ -784,13 +872,15 @@ test("W2: un grupo con alguna parte viva NO se cierra y se reutiliza", async () 
   assert.equal(grupos().length, 1);
 });
 
-test("W2: finalizar con un grupo todo terminal lo cierra y NO se une a él", async () => {
+test("W2: finalizar con un grupo todo terminal lo cierra y abre uno NUEVO para la parte", async () => {
   const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
   parte("old1", g.id, { estado: "Recolectado" });
   sembrar({ items: 2 });
   await DespachoService.finalizarListado(BORRADOR, null, {});
-  assert.equal(grupos()[0].estado, "cerrado");
-  assert.equal(Object.hasOwn(despachos().find((d) => d.id === BORRADOR), "grupo_id"), false);
+  assert.equal(grupos().find((x) => x.id === g.id).estado, "cerrado");
+  const nuevo = grupos().find((x) => x.estado === "abierto");
+  assert.ok(nuevo && nuevo.id !== g.id);
+  assert.equal(despachos().find((d) => d.id === BORRADOR).grupo_id, nuevo.id);
 });
 
 test("W2: listarGrupos cierra (y no lista como abierto) un grupo con todas las partes terminales", async () => {

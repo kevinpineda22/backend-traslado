@@ -116,7 +116,37 @@ async function cuadrarUnidad(despachoId, renglon, fila) {
  * @returns {Promise<{convertido:boolean, factor:number, unidad_anterior?:string, item:object|null}>}
  */
 export async function pasarRenglonAUnd(despachoId, itemId, despachadorId) {
-  await DespachoModel.assertPuedeRecolectar(despachoId, despachadorId);
+  const despacho = await DespachoModel.assertPuedeRecolectar(despachoId, despachadorId);
+
+  // Cola por usuario (047): convertir el renglón reescribe lo pedido, lo suelto y el total, así que
+  // es OTRA puerta de escritura y exige la misma propiedad que `/recolectar` y `asignar`. Sin
+  // bandera / Machado / despacho suelto no hay lectura extra: el flujo es el de siempre.
+  const exigirAsignacion = await Priorizacion.exigeAsignacion({
+    id: despachoId,
+    destino: despacho?.destino,
+    grupo_id: despacho?.grupo_id ?? null,
+  });
+  if (exigirAsignacion) {
+    const { data: r, error: errLeer } = await supabase
+      .from("traslados_items")
+      .select("id, descripcion, asignado_a, recolectado_por, agotado, motivo, cantidad_despachador")
+      .eq("id", itemId)
+      .eq("despacho_id", despachoId)
+      .maybeSingle();
+    if (errLeer) throw new Error(`Error al leer el producto: ${errLeer.message}`);
+    // Un renglón que ya no está en el despacho cae en RENGLON_FUERA_DEL_DESPACHO más abajo.
+    if (r && !escritorPuedeEscribir(r, despachadorId)) {
+      throw error(
+        409,
+        r.asignado_a
+          ? `"${r.descripcion || "Este producto"}" está asignado a ${r.asignado_a}.`
+          : `"${r.descripcion || "Este producto"}" no está asignado a vos: pedilo desde tu lista.`,
+        "ASIGNADO_A_OTRO",
+        { item_id: itemId, dueno: r.asignado_a ?? null },
+      );
+    }
+  }
+
   const res = await ContenedorModel.pasarRenglonAUnd(itemId, despachoId);
   if (!res?.ok) {
     throw error(

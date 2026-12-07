@@ -134,19 +134,31 @@ export async function publicarParcial(borradorId, { itemIds, universo } = {}) {
 }
 
 /**
- * Une un despacho recién finalizado al grupo abierto de su ruta, SIN cerrarlo.
- * Solo se une a un grupo que YA existe (nacido de una publicación parcial): un finalizar
- * sin publicaciones previas queda como el despacho normal de siempre, sin grupo.
+ * Une un despacho recién finalizado al grupo abierto de su ruta, SIN cerrarlo. Si no hay
+ * grupo abierto lo CREA (el llamador ya verificó que la priorización está activa): todo
+ * traslado de Llano con priorización pasa por la cola por usuario, que solo opera sobre
+ * despachos con `grupo_id`. El despacho finalizado es la parte (ya es "Creado", sin dueño,
+ * con `publicado_at`); no hace falta mover filas. La creación es segura ante carreras: el
+ * índice único parcial deja un solo grupo abierto por ruta (ver `obtenerOCrearAbierto`).
  * Best-effort: el despacho ya quedó publicado y funciona sin grupo (es un despacho
  * válido por sí solo), así que si falla (p. ej. 046 sin correr) se deja en el log.
  *
- * @returns {Promise<string|null>} id del grupo, o null si no hay grupo o no se pudo
+ * @returns {Promise<string|null>} id del grupo, o null si no se pudo
  */
 export async function unirAlGrupoAbierto(despacho) {
   try {
-    const grupo = await abiertoVigente({ origen: despacho.origen, destino: despacho.destino });
-    if (!grupo) return null;
-    await DespachoModel.asignarGrupo(despacho.id, grupo.id);
+    const grupo =
+      (await abiertoVigente({ origen: despacho.origen, destino: despacho.destino })) ??
+      (await GrupoModel.obtenerOCrearAbierto({
+        flujo: despacho.flujo,
+        origen: despacho.origen,
+        destino: despacho.destino,
+      }));
+    const atado = await DespachoModel.asignarGrupo(despacho.id, grupo.id);
+    if (!atado) {
+      console.error(`[grupos] ${despacho.id} ya no es un Creado sin grupo: queda legacy`);
+      return null;
+    }
     return grupo.id;
   } catch (err) {
     console.error(`[grupos] no se pudo unir ${despacho.id} al grupo abierto: ${err.message}`);
@@ -253,8 +265,10 @@ export async function listarGrupos(destino) {
  * asignados a él en partes vivas, sin distinguir mayúsculas), `sesion` ({estado, cupo,
  * asignados, pendientes}) y `cola` ({restantes}). Sin `usuario` la respuesta es la de S3.
  * Con `resolucion` (admin) cada parte trae además `resolucion` (ver `resolucionDePartes`).
+ * Con `sesiones` (admin) la vista trae `sesiones` (por despachador, todo el grupo) y cada parte
+ * la suya: [{usuario, estado, asignados, contados, pendientes, actualizado_at}].
  */
-export async function obtenerGrupo(id, { usuario, resolucion = false } = {}) {
+export async function obtenerGrupo(id, { usuario, resolucion = false, sesiones = false } = {}) {
   const grupo = await GrupoModel.findById(id);
   if (!grupo) throw createError(404, "Grupo no encontrado");
   // Con la bandera apagada los despachos del grupo son despachos normales: el grupo no
@@ -268,11 +282,13 @@ export async function obtenerGrupo(id, { usuario, resolucion = false } = {}) {
   // R9.5 (vista del admin, opt-in con `resolucion`): cada parte viva trae su resolución
   // (esperando / bloqueada por usuario X / lista para cerrar). Sin `resolucion` la vista es la
   // de S3/S4b.1 y no lee sesiones ni renglones de más (la consulta el despachador a menudo).
-  const lectura = resolucion ? await Priorizacion.resolucionDePartes(id, despachos) : null;
-  const partes = lectura
-    ? partesOrdenadas(despachos).map((p) => ({ ...p, resolucion: lectura.resoluciones.get(p.id) ?? null }))
-    : partesOrdenadas(despachos);
+  // `sesiones` (opt-in, admin) suma el avance por despachador sin consultas adicionales.
+  const lectura = resolucion || sesiones ? await Priorizacion.resolucionDePartes(id, despachos, { sesiones }) : null;
+  let partes = partesOrdenadas(despachos);
+  if (lectura && resolucion) partes = partes.map((p) => ({ ...p, resolucion: lectura.resoluciones.get(p.id) ?? null }));
+  if (lectura?.sesiones) partes = partes.map((p) => ({ ...p, sesiones: lectura.sesiones.porParte.get(p.id) ?? [] }));
   const vista = { grupo, partes, resumen: resumenDe(partes) };
+  if (lectura?.sesiones) vista.sesiones = lectura.sesiones.grupo;
   const nombre = typeof usuario === "string" ? usuario.trim() : "";
   if (!nombre) return vista;
   return { ...vista, ...(await Priorizacion.vistaUsuario(ctx, id, despachos, nombre, { filas: lectura?.filas })) };

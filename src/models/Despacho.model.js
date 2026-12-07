@@ -1,6 +1,7 @@
 import { supabase } from "../config/supabase.js";
 import * as ConteoModel from "./RecepcionConteo.model.js";
 import * as ColaModel from "./Cola.model.js";
+import { leerPorIds } from "../services/lecturaPaginada.js";
 
 const TABLE = "traslados_despachos";
 
@@ -35,6 +36,32 @@ function aplicarFiltroInactivo(query, filters = {}) {
   if (filters.inactivo === true) return query.eq("inactivo", true);
   if (filters.incluir_inactivos === true) return query;
   return query.eq("inactivo", false);
+}
+
+/**
+ * Ventana de fechas y paginación de la lista (aditivo: sin estos filtros no hace nada).
+ *
+ * `desde` (incluido) y `hasta` (excluido) acotan `fecha_campo` — `created_at` por
+ * defecto, o `updated_at` para "lo que se movió en este rango" (los finalizados:
+ * un traslado creado hace 10 días y cerrado ayer cuenta como reciente).
+ * `limit`/`offset` pagan el historial: con ellos el orden desempata por `id`, o
+ * las páginas se pisarían entre filas con el mismo `created_at`.
+ */
+function aplicarVentana(query, filters = {}) {
+  const campo = filters.fecha_campo === "updated_at" ? "updated_at" : "created_at";
+  if (filters.desde) query = query.gte(campo, filters.desde);
+  if (filters.hasta) query = query.lt(campo, filters.hasta);
+  return query;
+}
+
+function ordenarYPaginar(query, filters = {}) {
+  query = query.order("created_at", { ascending: false });
+  const limit = Number(filters.limit);
+  if (Number.isInteger(limit) && limit > 0) {
+    const offset = Math.max(0, Number(filters.offset) || 0);
+    query = query.order("id", { ascending: false }).range(offset, offset + limit - 1);
+  }
+  return query;
 }
 
 /**
@@ -110,8 +137,9 @@ export async function findAll(filters = {}) {
     query = query.eq("despachador_id", filters.despachador_id);
   }
   if (filters.admin_id) query = query.eq("admin_id", filters.admin_id);
+  query = aplicarVentana(query, filters);
 
-  const { data, error } = await query.order("created_at", { ascending: false });
+  const { data, error } = await ordenarYPaginar(query, filters);
 
   if (error) throw new Error(`Error al listar despachos: ${error.message}`);
   return data;
@@ -1497,8 +1525,9 @@ export async function findAllWithResumen(filters = {}) {
     query = query.eq("despachador_id", filters.despachador_id);
   }
   if (filters.admin_id) query = query.eq("admin_id", filters.admin_id);
+  query = aplicarVentana(query, filters);
 
-  const { data: despachos, error } = await query.order("created_at", { ascending: false });
+  const { data: despachos, error } = await ordenarYPaginar(query, filters);
   if (error) throw new Error(`Error al listar despachos: ${error.message}`);
   if (!despachos?.length) return [];
 
@@ -1520,23 +1549,23 @@ export async function findAllWithResumen(filters = {}) {
   // unos renglones salían dos veces y otros ninguna, y el "completos/total" de la
   // tarjeta bailaba de un número a otro sin que nadie tocara el traslado. Es el
   // mismo bug que tuvo la paginación de Connekta (CONTEXTO-Y-PENDIENTES §4.1).
+  //
+  // LECTURA EN PARALELO. Con el historial completo son ~40 páginas de 1000 filas:
+  // en serie eran ~40 viajes uno tras otro (~15 s). Ahora los ids se parten en
+  // bloques de 100 (URL acotada) y las páginas salen en tandas, con un tope global
+  // de 6 consultas simultáneas (ver services/lecturaPaginada). El resultado se
+  // agrega por despacho, así que el orden entre bloques no cambia ningún número.
   const ids = despachos.map((d) => d.id);
-  const PAGINA = 1000;
-  const items = [];
-  for (let desde = 0; ; desde += PAGINA) {
+  const items = await leerPorIds(ids, async (bloque, desde, hasta) => {
     const { data, error: errItems } = await supabase
       .from("traslados_items")
       .select("id, despacho_id, cantidad_despachador, agotado, cantidad_admin, motivo, siesa_omitido")
-      .in("despacho_id", ids)
+      .in("despacho_id", bloque)
       .order("id", { ascending: true })
-      .range(desde, desde + PAGINA - 1);
-
+      .range(desde, hasta);
     if (errItems) throw new Error(`Error al obtener resumen de items: ${errItems.message}`);
-    if (!data?.length) break;
-    items.push(...data);
-    // Una página incompleta es la última: evita una consulta de más por cada lista.
-    if (data.length < PAGINA) break;
-  }
+    return data;
+  });
 
   // 3. Armar resumen por despacho
   //
@@ -1659,11 +1688,19 @@ async function avanceRecepcion(despachos, items) {
   // Canastillas recibidas (038): "2 de 5" dice más que el conteo de productos
   // cuando el camión se descarga canastilla por canastilla.
   try {
-    const { data: canastillas } = await supabase
-      .from("traslados_contenedores")
-      .select("despacho_id, recepcion_estado")
-      .in("despacho_id", ids);
-    for (const c of canastillas || []) {
+    // Todo o nada: si un bloque falla, `leerPorIds` lanza y el catch de abajo descarta
+    // el conteo entero (mejor sin canastillas que con un número parcial).
+    const canastillas = await leerPorIds(ids, async (bloque, desde, hasta) => {
+      const { data, error } = await supabase
+        .from("traslados_contenedores")
+        .select("despacho_id, recepcion_estado")
+        .in("despacho_id", bloque)
+        .order("id", { ascending: true })
+        .range(desde, hasta);
+      if (error) throw new Error(`Error al leer las canastillas: ${error.message}`);
+      return data;
+    });
+    for (const c of canastillas) {
       const s = salida[c.despacho_id];
       if (!s) continue;
       s.canastillas = (s.canastillas || 0) + 1;
@@ -1860,10 +1897,10 @@ export async function agregarItemsBorrador(id, items) {
  * Rechaza un borrador vacío: un despacho sin ítems no es nada que recolectar, y
  * llegaría al despachador como una lista en blanco.
  */
-export async function finalizarBorrador(id, { despachadorId } = {}) {
+export async function finalizarBorrador(id, { despachadorId, omitirDespachadorSi } = {}) {
   const { data: cab } = await supabase
     .from(TABLE)
-    .select("estado, traslados_items(id)")
+    .select("estado, destino, traslados_items(id)")
     .eq("id", id)
     .single();
 
@@ -1891,7 +1928,13 @@ export async function finalizarBorrador(id, { despachadorId } = {}) {
   // listado"): mientras estuvo en Borrador el despachador no lo veía, así que la
   // espera real arranca en la ÚLTIMA publicación, no en la primera.
   const patch = { estado: "Creado", updated_at: ahora, disponible_at: ahora, publicado_at: ahora };
-  if (despachadorId) patch.despachador_id = despachadorId;
+  // `omitirDespachadorSi(destino)`: con la priorización activa la parte se agrupa y se
+  // atiende por la cola (sin dueño). Un `despachador_id` en una parte agrupada haría que
+  // el cierre de cualquier otro despachador fallara con 403, así que no se escribe. Si la
+  // unión al grupo falla después, la parte queda legacy SIN dueño: cualquiera puede tomarla.
+  if (despachadorId && !(omitirDespachadorSi && (await omitirDespachadorSi(cab.destino)))) {
+    patch.despachador_id = despachadorId;
+  }
 
   const { data, error } = await supabase
     .from(TABLE)
@@ -1936,7 +1979,7 @@ export async function finalizarBorrador(id, { despachadorId } = {}) {
 export async function reabrirBorrador(id) {
   const { data: cab } = await supabase
     .from(TABLE)
-    .select("estado, origen, destino, inactivo")
+    .select("estado, origen, destino, inactivo, grupo_id")
     .eq("id", id)
     .single();
 
@@ -1980,6 +2023,25 @@ export async function reabrirBorrador(id) {
     throw e;
   }
 
+  // Parte agrupada con productos ya asignados por la cola: reabrirla los dejaría
+  // huérfanos. Solo se consulta para partes con grupo (flag OFF / Machado: cero queries).
+  if (cab.grupo_id && capacidades.asignacion) {
+    const { data: asignados, error: errAsig } = await supabase
+      .from("traslados_items")
+      .select("id")
+      .eq("despacho_id", id)
+      .not("asignado_a", "is", null)
+      .limit(1);
+    if (!errAsig && asignados?.length) {
+      const e = new Error(
+        "La parte ya tiene productos asignados a despachadores; ciérrela desde el Monitor",
+      );
+      e.statusCode = 409;
+      e.expose = true;
+      throw e;
+    }
+  }
+
   const ahora = new Date().toISOString();
   const { data, error } = await supabase
     .from(TABLE)
@@ -1988,6 +2050,7 @@ export async function reabrirBorrador(id) {
       disponible_at: null,
       alerta_recoleccion_at: null,
       despachador_id: null,
+      ...(cab.grupo_id ? { grupo_id: null } : {}),
       updated_at: ahora,
     })
     .eq("id", id)
@@ -2192,8 +2255,17 @@ export async function findParteDeGrupo(id) {
 
 /** Ata un despacho a un grupo de publicación (046). Un `Creado` no pierde nada por esto. */
 export async function asignarGrupo(id, grupoId) {
-  const { error } = await supabase.from(TABLE).update({ grupo_id: grupoId }).eq("id", id);
+  // Solo un `Creado` sin grupo: si el despacho cambió de estado o ya tiene grupo entre
+  // medio, no se pisa. @returns {Promise<boolean>} true si se ató.
+  const { data, error } = await supabase
+    .from(TABLE)
+    .update({ grupo_id: grupoId })
+    .eq("id", id)
+    .eq("estado", "Creado")
+    .is("grupo_id", null)
+    .select("id");
   if (error) throw new Error(`Error al asignar el grupo al despacho: ${error.message}`);
+  return (data?.length ?? 0) > 0;
 }
 
 function errorHttp(status, mensaje) {

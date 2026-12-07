@@ -240,10 +240,23 @@ export async function listarListados() {
  * Es el punto sin retorno del flujo semanal — después de esto no se agregan ítems.
  */
 export async function finalizarListado(id, despachadorId = null, { universo } = {}) {
-  const despacho = await DespachoModel.finalizarBorrador(id, { despachadorId });
+  // El contexto se resuelve una sola vez: el modelo lo pide (si hay despachador elegido)
+  // para decidir si escribe el dueño, y acá se reutiliza para agrupar.
+  let ctx;
+  let ctxListo = false;
+  const despacho = await DespachoModel.finalizarBorrador(id, {
+    despachadorId,
+    omitirDespachadorSi: despachadorId
+      ? async (destino) => {
+          ctx = await Priorizacion.contextoPriorizacion(destino);
+          ctxListo = true;
+          return !!ctx;
+        }
+      : undefined,
+  });
   // Publicado: se mide qué buckets revisó el admin (Llano con priorización activa).
   // Los ítems ya traen su bucket, estampado cuando entraron al listado.
-  const ctx = await Priorizacion.contextoPriorizacion(despacho.destino);
+  if (!ctxListo) ctx = await Priorizacion.contextoPriorizacion(despacho.destino);
   // Llano con priorización: lo que quedaba en el borrador es la última parte del grupo
   // abierto. Se une SIN cerrarlo: otras partes (o un nuevo borrador) pueden seguir llegando.
   const grupoId = ctx ? await GruposService.unirAlGrupoAbierto(despacho) : null;
@@ -471,8 +484,13 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
         //
         // Va en SU PROPIO try y ANTES de los pendientes: un fallo al decidir o clasificar los
         // pendientes (alcance, stock) nunca debe dejar los parciales sin su motivo.
+        //
+        // Con el ALCANCE de la cola (R8.1) lo único que se protege es lo contado a medias que sostiene
+        // una sesión ACTIVA (su dueño sigue trabajando). Todo otro conteo parcial (terminada, liberada,
+        // legado sin asignado_a) es un hecho y se marca. `alcance` null = como siempre.
         const parciales = (despacho.traslados_items || []).filter((it) => {
           if (it.motivo || it.agotado) return false;
+          if (alcance?.sostenidoPorActiva?.(it)) return false;
           const recogido = Number(it.cantidad_despachador);
           const pedido = Number(it.cantidad_admin) || 0;
           return recogido > 0 && pedido > 0 && recogido < pedido;
