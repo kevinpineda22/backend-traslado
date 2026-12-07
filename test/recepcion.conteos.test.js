@@ -177,6 +177,20 @@ test("sobrante escaneado con y sin el relleno de ceros es la MISMA fila", async 
   assert.equal(conteos()[0].cantidad, 3);
 });
 
+test("sobrante con un NOMBRE como código vuelve en `fuera` y no se escribe (ancheta 00801)", async () => {
+  const r = await RecepcionService.registrarConteos(D, ANA, [
+    { codigo_item: "Ancheta pequeña", descripcion: "Ancheta N.2026 pequeña", cantidad: 25 },
+    { codigo_item: "182224+", cantidad: 1 },
+  ]);
+
+  assert.equal(r.guardados, 1);
+  assert.equal(r.fuera.length, 1);
+  assert.equal(r.fuera[0].codigo, "CODIGO_INVALIDO");
+  assert.equal(r.fuera[0].codigo_item, "Ancheta pequeña");
+  assert.match(r.fuera[0].error, /no es un código de producto/);
+  assert.deepEqual(conteos().map((f) => f.codigo_item), ["182224+"]);
+});
+
 test("validador: un conteo sin item_id ni código se rechaza", () => {
   let status = null;
   validators.conteosRecepcion(

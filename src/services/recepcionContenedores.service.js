@@ -211,7 +211,7 @@ export async function entrar(despachoId, contenedorId, auditorId, { tomar = fals
   if (RESUELTA.includes(c.recepcion_estado)) {
     throw error(
       409,
-      `La canastilla ${c.numero} ya se ${c.recepcion_estado === "no_recibido" ? "declaró no recibida" : "cerró"}. Reabrila si hay que corregir algo.`,
+      `La canastilla ${c.numero} ya se ${c.recepcion_estado === "no_recibido" ? "declaró no recibida" : "cerró"}. Reábrala si hay que corregir algo.`,
       "CANASTILLA_RESUELTA",
     );
   }
@@ -251,7 +251,7 @@ export async function cerrar(despachoId, contenedorId, auditorId, { forzar = fal
     return { cerrado: true, match: Boolean(c.recepcion_resultado?.match), recontar: [], faltantes: 0, confirmadas: 0, sobrantes: 0 };
   }
   if (c.recepcion_estado === "no_recibido") {
-    throw error(409, `La canastilla ${c.numero} está declarada como no recibida. Reabrila primero.`, "CANASTILLA_RESUELTA");
+    throw error(409, `La canastilla ${c.numero} está declarada como no recibida. Reábrala primero.`, "CANASTILLA_RESUELTA");
   }
 
   const [lista, filas] = await Promise.all([

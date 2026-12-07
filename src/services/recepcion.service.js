@@ -19,6 +19,13 @@ import { ocultoParaAuditor } from "./despacho.service.js";
 const ESTADOS_EN_RECEPCION = ["Recolectado", "En_recepcion"];
 
 /**
+ * ¿Tiene forma de código de producto o de barras? Solo dígitos, con un `+`
+ * final opcional (SIESA guarda algunos así). Gemelo de `esCodigoNumerico` en
+ * el front (`src/pages/Traslados/utils/busquedaRecepcion.js`).
+ */
+export const esCodigoNumerico = (codigo) => /^\d+\+?$/.test(String(codigo ?? "").trim());
+
+/**
  * Error de "esta recepción ya cerró". Lleva código propio para que la cola del
  * celular lo distinga de una caída de red: un conteo que llega tarde a un
  * traslado ya firmado no se va a poder guardar nunca, y reintentarlo cada 3
@@ -139,7 +146,7 @@ export async function registrarConteos(despachoId, auditorId, conteos = [], disp
           contenedor_id: contenedorId,
           codigo: "CANASTILLA_CERRADA",
           error: can
-            ? `La canastilla ${can.numero} ya se ${can.recepcion_estado === "no_recibido" ? "declaró no recibida" : "cerró"}${can.recepcion_por ? ` (${can.recepcion_por})` : ""}. Reabrila para seguir contando en ella.`
+            ? `La canastilla ${can.numero} ya se ${can.recepcion_estado === "no_recibido" ? "declaró no recibida" : "cerró"}${can.recepcion_por ? ` (${can.recepcion_por})` : ""}. Reábrala para seguir contando en ella.`
             : "Esa canastilla no es de este traslado.",
         });
         continue;
@@ -170,6 +177,21 @@ export async function registrarConteos(despachoId, auditorId, conteos = [], disp
         dispositivo,
       });
     } else {
+      // Fuera de lista solo con un código de verdad. Un texto como código
+      // ("Ancheta pequeña", traslado a 00801 del 2026-12-07) no identifica nada en
+      // SIESA: partía la mercancía en un renglón real en 0 y una fila inventada
+      // que no podía subir nunca. Va aparte, sin reintento, como una canastilla
+      // cerrada: el panel lo muestra y pide el código.
+      if (!esCodigoNumerico(c.codigo_item)) {
+        fuera.push({
+          item_id: null,
+          codigo_item: c.codigo_item || null,
+          contenedor_id: contenedorId,
+          codigo: "CODIGO_INVALIDO",
+          error: `"${String(c.codigo_item || "").trim()}" no es un código de producto. Digite el código del ítem (solo números) o escanee el código de barras.`,
+        });
+        continue;
+      }
       filas.push({
         contenedor_id: contenedorId,
         item_id: null,
@@ -231,7 +253,7 @@ export async function recontar(
   if (contenedorId) {
     const can = await ContenedorModel.buscar(despachoId, contenedorId);
     if (!can || !["pendiente", "contando"].includes(can.recepcion_estado)) {
-      throw createError(409, "Esa canastilla ya se cerró. Reabrila para recontar en ella.");
+      throw createError(409, "Esa canastilla ya se cerró. Reábrala para recontar en ella.");
     }
   }
   const visibles = new Map(
