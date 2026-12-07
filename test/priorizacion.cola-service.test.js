@@ -319,7 +319,7 @@ test("vista del usuario: solo sus renglones (sin distinguir mayúsculas), ordena
   assert.ok(v.items.every((i) => i.descripcion), "filas completas (no solo ids)");
   assert.deepEqual(v.sesion, { estado: "activa", cupo: 100, asignados: 3, pendientes: 3 });
   // Q1 y Q2 son libres; Z1 tiene una fila tocada: la unidad no se reclama.
-  assert.deepEqual(v.cola, { restantes: 2 });
+  assert.deepEqual(v.cola, { restantes: 2, compartibles: 0 });
   assert.ok(v.grupo && v.partes && v.resumen, "conserva el contrato de S3");
 });
 
@@ -337,7 +337,7 @@ test("vista: usuario sin sesión -> estado null, cupo inicial de la config, nada
   const v = await GruposService.obtenerGrupo(GRUPO, { usuario: "nuevo@x.com" });
   assert.deepEqual(v.items, []);
   assert.deepEqual(v.sesion, { estado: null, cupo: 100, asignados: 0, pendientes: 0 });
-  assert.deepEqual(v.cola, { restantes: 2 });
+  assert.deepEqual(v.cola, { restantes: 2, compartibles: 0 });
 });
 
 test("vista: sesión terminada/liberada se refleja en el estado", async () => {
@@ -666,4 +666,103 @@ test("F2: +40 sin sesión y sin función (049 ausente) cae a reclamar y también
   });
   await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }), 409, "SESION_TERMINADA");
   assert.equal(rpcs("traslados_reclamar")[0].args.p_extra, true);
+});
+
+/* ── Repartir con un compañero (053) ─────────────────────────────────────── */
+
+const SES = (usuario, estado = "activa") => ({
+  id: `s-${usuario}`, grupo_id: GRUPO, usuario, estado, cupo: 40, abierta_at: "2026-11-30T08:00:00Z",
+});
+const loteDe = (usuario, k, prefijo = "B") => {
+  for (let i = 1; i <= k; i += 1) items().push(fila(P1, `${prefijo}${i}`, { asignado_a: usuario }));
+};
+const repartido = (over = {}) =>
+  respuestaReclamar({ nuevas_unidades: 12, nuevos_renglones: 12, partes_tocadas: [P1], cola_restante: 0, robados: 12, donante: "beto@x.com", ...over });
+
+test("053 pedir con la cola vacía: reparte con el compañero y devuelve robados", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar({ nuevas_unidades: 0, nuevos_renglones: 0, partes_tocadas: [], cola_restante: 0 }), error: null });
+  bd.rpcs.traslados_repartir = async () => ({ data: repartido(), error: null });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(r.robados, 12);
+  assert.equal(r.donante, "beto@x.com");
+  assert.deepEqual(rpcs("traslados_repartir")[0].args, {
+    p_grupo: GRUPO, p_usuario: "ana@x.com", p_cupo_inicial: 100, p_tanda: 30, p_minimo: Priorizacion.MINIMO_REPARTO,
+  });
+});
+
+test("053 con cola libre NO se llama a repartir (la cola manda)", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  bd.rpcs.traslados_repartir = async () => ({ data: repartido(), error: null });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(rpcs("traslados_repartir").length, 0);
+  assert.equal(r.robados, undefined);
+});
+
+test("053 +40 con la cola vacía reparte en vez de rechazar; sin nada que repartir sigue siendo COLA_VACIA", async () => {
+  items().push(fila(P1, "A1", { asignado_a: "ana@x.com", cantidad_despachador: 2 }));
+  bd.tablas.traslados_grupo_sesiones.push(SES("ana@x.com"));
+  bd.rpcs.traslados_repartir = async () => ({ data: repartido(), error: null });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true });
+  assert.equal(r.robados, 12);
+  assert.equal(rpcs("traslados_reclamar_extra").length, 0, "con la cola vacía no se suma cupo");
+
+  bd.rpcs.traslados_repartir = async () => ({ data: repartido({ robados: 0, nuevas_unidades: 0, donante: null }), error: null });
+  await rechaza(Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true }), 409, "COLA_VACIA");
+});
+
+test("053 la cola se vacía entre el pre-check y el lock: COLA_VACIA de la 049 pasa a repartir", async () => {
+  sembrarTodoContadoConCola();
+  bd.rpcs.traslados_reclamar_extra = async () => ({ data: null, error: { code: "P0001", message: "TRASLADOS_COLA_VACIA" } });
+  bd.rpcs.traslados_repartir = async () => ({ data: repartido(), error: null });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true });
+  assert.equal(r.robados, 12);
+});
+
+test("053 CUPO_DISPONIBLE de repartir no es error para quien pidió: devuelve lo de la cola", async () => {
+  const vacio = respuestaReclamar({ nuevas_unidades: 0, nuevos_renglones: 0, partes_tocadas: [], cola_restante: 0 });
+  bd.rpcs.traslados_reclamar = async () => ({ data: vacio, error: null });
+  bd.rpcs.traslados_repartir = async () => ({ data: null, error: { code: "P0001", message: "TRASLADOS_CUPO_DISPONIBLE" } });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(r.nuevas_unidades, 0);
+  assert.equal(r.robados, undefined);
+});
+
+test("053 sin la migración (función ausente) todo sigue como antes", async () => {
+  const vacio = respuestaReclamar({ nuevas_unidades: 0, nuevos_renglones: 0, partes_tocadas: [], cola_restante: 0 });
+  bd.rpcs.traslados_reclamar = async () => ({ data: vacio, error: null });
+  const avisos = [];
+  mock.method(console, "warn", (...a) => avisos.push(a.join(" ")));
+  try {
+    const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+    assert.equal(r.nuevas_unidades, 0);
+    assert.equal(rpcs("traslados_repartir").length, 1);
+  } finally {
+    mock.restoreAll();
+  }
+});
+
+test("053 compartiblesPara: mitad del activo más cargado, unidades enteras sin tocar, mínimo 10", () => {
+  const f = (codigo, asignado_a, over = {}) => ({ despacho_id: P1, codigo_item: codigo, asignado_a, cantidad_despachador: null, motivo: null, agotado: false, ...over });
+  const filas = [];
+  for (let i = 1; i <= 20; i += 1) filas.push(f(`B${i}`, "Beto@x.com"));
+  for (let i = 1; i <= 30; i += 1) filas.push(f(`T${i}`, "term@x.com"));
+  filas.push(f("B1", "beto@x.com", { cantidad_despachador: 3 })); // B1 tocada en otra presentación: no cuenta
+  filas.push(f("M1", "beto@x.com"), f("M1", "caro@x.com"));        // dos dueños: no cuenta
+  const ses = [SES("beto@x.com"), SES("term@x.com", "terminada"), SES("ana@x.com")];
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", ses), 9); // 19 enteras -> 9
+  assert.equal(Priorizacion.compartiblesPara(filas, "BETO@x.com", ses), 0, "a sí mismo no");
+  assert.equal(Priorizacion.compartiblesPara(filas.slice(0, 9), "ana@x.com", ses), 0, "menos de 10: nada");
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", []), 0);
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", ses, 5), 5, "topa en la tanda");
+});
+
+test("053 vista: con la cola vacía informa compartibles; con cola no lee sesiones de más", async () => {
+  bd.tablas.traslados_grupo_sesiones.push(SES("beto@x.com"));
+  loteDe("beto@x.com", 24);
+  const v = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(v.cola, { restantes: 0, compartibles: 12 });
+
+  items().push(fila(P1, "LIBRE"));
+  const v2 = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(v2.cola, { restantes: 1, compartibles: 0 });
 });

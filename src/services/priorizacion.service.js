@@ -898,6 +898,49 @@ export function analizarCola(filas, usuario) {
   return { asignados, pendientes, restantes, grafias: [...grafias] };
 }
 
+/**
+ * Por debajo de esto un compañero "está por terminar": repartirle cuesta más de lo que ahorra.
+ * Es el `p_minimo` de `traslados_repartir` (053); la vista usa el mismo número para no ofrecer
+ * un botón que el servidor después rechazaría.
+ */
+export const MINIMO_REPARTO = 10;
+
+/**
+ * Cuántos productos podría pasarle a `usuario` el compañero ACTIVO más cargado (053): unidades
+ * enteras de un único dueño, todas sin tocar. Devuelve 0 si nadie llega a `MINIMO_REPARTO`.
+ * Es la misma cuenta que hace la base para elegir donante; acá solo informa.
+ * @param {object[]} filas - renglones de las partes vivas
+ * @param {string} usuario
+ * @param {object[]} sesiones - sesiones del grupo (`usuario`, `estado`)
+ * @param {number} [tanda] - tope por pedido (`cupoExtra`), igual que `p_tanda` en la base
+ */
+export function compartiblesPara(filas, usuario, sesiones, tanda = Infinity) {
+  const yo = normalizar(usuario);
+  const activos = new Set(
+    (sesiones || []).filter((s) => s.estado === "activa").map((s) => normalizar(s.usuario)),
+  );
+  activos.delete(yo);
+  if (activos.size === 0) return 0;
+
+  const unidades = new Map();
+  for (const f of filas) {
+    const clave = `${f.despacho_id}|${f.codigo_item}`;
+    if (!unidades.has(clave)) unidades.set(clave, []);
+    unidades.get(clave).push(f);
+  }
+  const porDuenio = new Map();
+  for (const filasUnidad of unidades.values()) {
+    const duenios = new Set(filasUnidad.map((f) => (f.asignado_a ? normalizar(f.asignado_a) : "")));
+    if (duenios.size !== 1) continue;
+    const [duenio] = duenios;
+    if (!activos.has(duenio)) continue;
+    if (!filasUnidad.every((f) => DespachoModel.esMovibleAParte2(f))) continue;
+    porDuenio.set(duenio, (porDuenio.get(duenio) || 0) + 1);
+  }
+  const max = Math.max(0, ...porDuenio.values());
+  return max >= MINIMO_REPARTO ? Math.min(Math.floor(max / 2), Math.max(Number(tanda) || 0, 1)) : 0;
+}
+
 /** Ids de las partes Creado del grupo donde el usuario tiene renglones asignados. */
 async function partesCreadoConRenglonesDe(grupoId, usuario) {
   const creadas = vivasDe(await GrupoModel.partesDe([grupoId])).filter((d) => d.estado === "Creado");
@@ -906,6 +949,26 @@ async function partesCreadoConRenglonesDe(grupoId, usuario) {
   const filas = await ColaModel.leerFilasVivas(creadas.map((d) => d.id));
   const con = new Set(filas.filter((f) => f.asignado_a && normalizar(f.asignado_a) === yo).map((f) => f.despacho_id));
   return creadas.map((d) => d.id).filter((id) => con.has(id));
+}
+
+/**
+ * Pide a la base que le pase al usuario parte de la lista del compañero más cargado (053).
+ * `null` si la 053 no está aplicada o si el usuario todavía tiene pendientes (la base lo
+ * rechaza con CUPO_DISPONIBLE: no es un error para quien pidió, simplemente no hay reparto).
+ */
+async function intentarRepartir(pedido) {
+  try {
+    return await ColaModel.repartir({
+      grupoId: pedido.grupoId,
+      usuario: pedido.usuario,
+      cupoInicial: pedido.cupoInicial,
+      tanda: pedido.cupoExtra,
+      minimo: MINIMO_REPARTO,
+    });
+  } catch (err) {
+    if (err?.codigo === "CUPO_DISPONIBLE") return null;
+    throw err;
+  }
 }
 
 /**
@@ -931,6 +994,8 @@ export async function solicitarCola(grupoId, { usuario, extra = false } = {}) {
   // responder sin tocar el lock (y para el camino anterior si la 049 no está aplicada).
   // Solo aplica con sesión ACTIVA: sin ella (nueva, liberada o terminada) manda la 047 (G1.5):
   // sesión nueva con el cupo inicial, o SESION_TERMINADA para quien ya cerró su lista.
+  // Cola vacía en el "+40": en vez de rechazar enseguida se intenta repartir (053, abajo).
+  let colaVacia = false;
   if (extra === true) {
     const sesion = await ColaModel.sesionDe(grupoId, nombre);
     if (sesion?.estado === "activa") {
@@ -940,14 +1005,12 @@ export async function solicitarCola(grupoId, { usuario, extra = false } = {}) {
       if (pendientes > 0) {
         throw errorNegocio(
           409,
-          "Todavía tenés productos sin registrar en tu lista: terminalos antes de pedir más.",
+          "Todavía tiene productos sin registrar en su lista: termínelos antes de pedir más.",
           "CUPO_DISPONIBLE",
         );
       }
       // Nada libre en la cola: sumar cupo no daría nada y se acumularía sin sentido en la base.
-      if (restantes === 0) {
-        throw errorNegocio(409, "No quedan productos en la cola.", "COLA_VACIA");
-      }
+      colaVacia = restantes === 0;
     }
   }
 
@@ -960,8 +1023,24 @@ export async function solicitarCola(grupoId, { usuario, extra = false } = {}) {
   // "+40": la autoridad es la función `traslados_reclamar_extra` (049), que re-verifica DENTRO
   // del lock del grupo lo que arriba se miró sin lock. Sin la 049 (`null`; el modelo ya avisó
   // que la ventana de carrera sigue abierta) se usa el camino anterior.
-  let r = extra === true ? await ColaModel.reclamarExtra(pedido) : null;
-  if (r === null) r = await ColaModel.reclamar({ ...pedido, extra: extra === true });
+  let r = null;
+  if (extra === true && !colaVacia) {
+    try {
+      r = await ColaModel.reclamarExtra(pedido);
+    } catch (err) {
+      if (err?.codigo !== "COLA_VACIA") throw err;
+      colaVacia = true; // otro se llevó lo último entre la lectura y el lock
+    }
+  }
+  if (r === null && !colaVacia) r = await ColaModel.reclamar({ ...pedido, extra: extra === true });
+
+  // Cola vacía: repartir con el compañero más cargado (053). Solo si la cola no dio nada.
+  const sinNada = r !== null && Number(r.nuevas_unidades) === 0 && Number(r.cola_restante) === 0;
+  if (colaVacia || sinNada) {
+    const reparto = await intentarRepartir(pedido);
+    if (reparto && Number(reparto.robados) > 0) r = reparto;
+    else if (r === null) throw errorNegocio(409, "No quedan productos en la cola.", "COLA_VACIA");
+  }
 
   // Se inician las partes tocadas AHORA y también cualquier parte Creado donde el usuario ya
   // tenga renglones (un inicio que falló antes se cura en la siguiente solicitud).
@@ -1069,8 +1148,20 @@ export async function vistaUsuario(ctx, grupoId, partes, usuario, { filas: filas
       asignados,
       pendientes,
     },
-    cola: { restantes },
+    // compartibles: cuántos productos le pasaría el compañero más cargado si pide (053). Solo se
+    // calcula con la cola vacía (es cuando el botón lo usa) para no leer las sesiones en cada sondeo.
+    cola: { restantes, compartibles: await compartiblesSiHaceFalta(grupoId, filas, usuario, restantes, ctx.config.cupoExtra) },
   };
+}
+
+async function compartiblesSiHaceFalta(grupoId, filas, usuario, restantes, tanda) {
+  if (restantes > 0) return 0;
+  try {
+    return compartiblesPara(filas, usuario, await ColaModel.sesionesDelGrupo(grupoId), tanda);
+  } catch (e) {
+    console.warn(`[cola] no se pudieron leer las sesiones para repartir: ${e.message}`);
+    return 0;
+  }
 }
 
 /**

@@ -192,6 +192,26 @@ export function reclamarExtra({ grupoId, usuario, cupoInicial = 120, cupoExtra =
 }
 
 /**
+ * Repartir con un compañero (053): igual que `reclamar` sin extra, pero si la cola está vacía
+ * toma la MITAD (tope `tanda`) de lo sin tocar del compañero activo más cargado, si tiene al
+ * menos `minimo`. Devuelve la forma de `reclamar` + { robados, donante }.
+ * Devuelve `null` si la 053 no está aplicada (el llamador sigue con el camino anterior).
+ * Errores: 409 CUPO_DISPONIBLE, 409 SESION_TERMINADA, 409 GRUPO_CERRADO, 503 COLA_OCUPADA.
+ * @returns {Promise<object|null>}
+ */
+export function repartir({ grupoId, usuario, cupoInicial = 120, tanda = 40, minimo = 10 }) {
+  return llamarRpc(
+    "traslados_repartir",
+    { p_grupo: grupoId, p_usuario: usuario, p_cupo_inicial: cupoInicial, p_tanda: tanda, p_minimo: minimo },
+    {
+      opcional: true,
+      migracion: "053",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && d.sesion != null,
+    },
+  );
+}
+
+/**
  * Compuerta de cierre (050): pasa la parte a Pendiente_carga DENTRO del lock del grupo, solo si
  * sigue En_recoleccion y está resuelta (sin cola ni dueños bloqueantes), y borra su fallo de
  * cierre en la misma transacción. Devuelve la cabecera de la parte tal como la devuelve el
