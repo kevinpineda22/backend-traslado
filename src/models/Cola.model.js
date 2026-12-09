@@ -29,7 +29,7 @@ export const ERRORES_COLA = {
   TRASLADOS_GRUPO_NO_ABIERTO: [409, "El grupo ya no está abierto.", "GRUPO_NO_ABIERTO"],
   TRASLADOS_SESION_TERMINADA: [
     409,
-    "Ya declaraste que terminaste tu lista en este traslado: no se puede pedir más productos.",
+    "Ya declaraste que terminaste tu lista y aún tienes productos sin registrar en este traslado: no se puede pedir más productos.",
     "SESION_TERMINADA",
   ],
   TRASLADOS_PARTE_NO_EXISTE: [404, "La parte no existe.", "PARTE_NO_EXISTE"],
