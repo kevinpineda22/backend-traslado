@@ -3,6 +3,7 @@ import "dotenv/config";
 import { ejecutarConsulta } from "../config/connekta.js";
 import { resolverCO, fechaSiesa, unidadSiesa } from "./siesaRequisicion.service.js";
 import { sandboxOn } from "../config/sandbox.js";
+import { AJUSTE_TIMEOUT_MS } from "../config/siesaTiempos.js";
 
 /* =============================================
    Ajuste de inventario a SIESA (/conectoresimportar, conector 250295
@@ -735,7 +736,8 @@ export async function importarAjuste(despacho, faltantes) {
       conniToken: cfg.token(),
       "Content-Type": "application/json",
     },
-    timeout: 60_000,
+    // Constante COMPARTIDA con el orquestador: su guarda de presupuesto cuenta este tiempo.
+    timeout: AJUSTE_TIMEOUT_MS,
     validateStatus: () => true,
   });
 
