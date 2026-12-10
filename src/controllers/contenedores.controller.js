@@ -107,6 +107,25 @@ export async function reabrir(req, res, next) {
   }
 }
 
+/**
+ * PATCH /api/despachos/:id/contenedores/:cid
+ * Body: { despachador_id, numero }
+ * Resp: { ok, data: contenedor, aviso }
+ */
+export async function renombrar(req, res, next) {
+  try {
+    const { contenedor, aviso } = await ContenedoresService.renombrar(
+      req.params.id,
+      req.params.cid,
+      req.body.numero,
+      req.body.despachador_id ?? null,
+    );
+    res.json({ ok: true, data: contenedor, aviso });
+  } catch (error) {
+    next(error);
+  }
+}
+
 /** DELETE /api/despachos/:id/contenedores/:cid — solo vacío. */
 export async function borrar(req, res, next) {
   try {

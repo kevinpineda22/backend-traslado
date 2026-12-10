@@ -162,6 +162,25 @@ export async function borrar(contenedorId) {
 }
 
 /**
+ * Cambia el número pintado. Solo la etiqueta: el contenido y el estado no se
+ * tocan. @returns {Promise<object|null>} la fila, o null si el número ya lo tiene
+ * otra canastilla del traslado (dos celulares a la vez: decide la base).
+ */
+export async function renombrar(contenedorId, numero) {
+  const { data, error } = await supabase
+    .from(TABLE)
+    .update({ numero: normalizarNumero(numero), updated_at: new Date().toISOString() })
+    .eq("id", contenedorId)
+    .select()
+    .single();
+  if (error) {
+    if (error.code === "23505") return null;
+    throw new Error(`Error al cambiar el número del contenedor: ${error.message}`);
+  }
+  return data;
+}
+
+/**
  * Cambia el estado de RECEPCIÓN (038). `soloSi` ata la escritura al estado leído
  * — dos auditores cerrando la misma canastilla a la vez: el segundo no pisa el
  * resultado del primero.

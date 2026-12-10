@@ -178,15 +178,30 @@ export async function listar(despachoId) {
  * Crea un contenedor abierto. El número es el de la canastilla física.
  * @returns {Promise<{contenedor:object, aviso:string|null}>}
  */
-export async function crear(despachoId, numero, despachadorId) {
-  await DespachoModel.assertPuedeRecolectar(despachoId, despachadorId);
-
+/** Normaliza y valida el número digitado; lanza 400 si está vacío o es largo. */
+function numeroValido(numero) {
   const n = ContenedorModel.normalizarNumero(numero);
   if (!n) throw error(400, "Escribí el número de la canastilla.", "NUMERO_VACIO");
   if (n.length > LARGO_MAX_NUMERO) {
     throw error(400, `El número no puede tener más de ${LARGO_MAX_NUMERO} caracteres.`, "NUMERO_LARGO");
   }
+  return n;
+}
 
+// Aviso, no bloqueo: puede ser una canastilla que volvió y se reusa.
+async function avisoOtrosDespachos(n, despachoId) {
+  const otros = await ContenedorModel.usosEnOtrosDespachos(n, despachoId);
+  return otros.length
+    ? `Ojo: la canastilla ${n} también figura en otro traslado activo (${otros
+        .map((id) => String(id).slice(0, 8))
+        .join(", ")}). Verificá que el número esté bien.`
+    : null;
+}
+
+export async function crear(despachoId, numero, despachadorId) {
+  await DespachoModel.assertPuedeRecolectar(despachoId, despachadorId);
+
+  const n = numeroValido(numero);
   const existente = await ContenedorModel.buscarPorNumero(despachoId, n);
   const duplicado = () =>
     error(
@@ -200,15 +215,32 @@ export async function crear(despachoId, numero, despachadorId) {
   const contenedor = await ContenedorModel.crear(despachoId, n, despachadorId);
   if (!contenedor) throw duplicado();
 
-  // Aviso, no bloqueo: puede ser una canastilla que volvió y se reusa.
-  const otros = await ContenedorModel.usosEnOtrosDespachos(n, despachoId);
-  const aviso = otros.length
-    ? `Ojo: la canastilla ${n} también figura en otro traslado activo (${otros
-        .map((id) => String(id).slice(0, 8))
-        .join(", ")}). Verificá que el número esté bien.`
-    : null;
+  return { contenedor: { ...contenedor, items: [] }, aviso: await avisoOtrosDespachos(n, despachoId) };
+}
 
-  return { contenedor: { ...contenedor, items: [] }, aviso };
+/**
+ * Cambia el número de una canastilla (se digitó mal). Con o sin productos,
+ * abierta o cerrada: es solo la etiqueta, lo que tiene adentro no cambia. Solo
+ * en recolección: después, el número es lo que el recibidor busca y lo que
+ * salió impreso en el manifiesto.
+ * @returns {Promise<{contenedor:object, aviso:string|null}>}
+ */
+export async function renombrar(despachoId, contenedorId, numero, despachadorId) {
+  await DespachoModel.assertPuedeRecolectar(despachoId, despachadorId);
+  const c = await contenedorDe(despachoId, contenedorId);
+  const n = numeroValido(numero);
+  if (n === c.numero) return { contenedor: c, aviso: null };
+
+  const existente = await ContenedorModel.buscarPorNumero(despachoId, n);
+  const duplicado = () =>
+    error(409, `Ya hay una canastilla ${n} en este traslado. Use otro número.`, "NUMERO_DUPLICADO", {
+      contenedor_id: existente?.id || null,
+    });
+  if (existente) throw duplicado();
+
+  const contenedor = await ContenedorModel.renombrar(c.id, n);
+  if (!contenedor) throw duplicado();
+  return { contenedor, aviso: await avisoOtrosDespachos(n, despachoId) };
 }
 
 /**

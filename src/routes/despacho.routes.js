@@ -70,6 +70,7 @@ router.post(
   ContenedoresController.pasarRenglonAUnd,
 );
 router.post("/:id/contenedores/:cid/reabrir", validators.accionContenedor, ContenedoresController.reabrir);
+router.patch("/:id/contenedores/:cid", validators.crearContenedor, ContenedoresController.renombrar);
 router.delete("/:id/contenedores/:cid", ContenedoresController.borrar);
 // Recepción por canastilla, vista del admin (038).
 router.get("/:id/recepcion-canastillas", ContenedoresController.detalleRecepcion);

@@ -254,6 +254,43 @@ test("no se cierra vacía; no se borra con contenido; vacía se borra", async ()
   assert.equal(bd.tablas.traslados_contenedores.length, 0);
 });
 
+/* ── CAMBIAR EL NÚMERO ─────────────────────────────────────────────────────── */
+
+test("cambiar el número con productos adentro: el contenido y el total no se mueven", async () => {
+  const c = await nuevo("15");
+  await meter(c, 0, 4);
+  await Contenedores.cerrar(D, c.id, ANA);
+  const { contenedor } = await Contenedores.renombrar(D, c.id, " 051 ", BETO);
+  assert.equal(contenedor.numero, "51");
+  assert.equal(contenedor.estado, "cerrado");
+  const [vista] = await Contenedores.listar(D);
+  assert.equal(vista.numero, "51");
+  assert.deepEqual(
+    vista.items.map((f) => [f.item_id, Number(f.cantidad)]),
+    [[itemId(0), 4]],
+  );
+  assert.equal(Number(renglon(0).cantidad_despachador), 4);
+});
+
+test("cambiar el número: no repite otra del traslado, valida y solo en recolección", async () => {
+  const c1 = await nuevo("1");
+  await nuevo("2");
+  await assert.rejects(
+    Contenedores.renombrar(D, c1.id, "002", ANA),
+    (e) => e.statusCode === 409 && e.codigo === "NUMERO_DUPLICADO",
+  );
+  await assert.rejects(Contenedores.renombrar(D, c1.id, "  ", ANA), (e) => e.codigo === "NUMERO_VACIO");
+  // El mismo número (escrito distinto) no es error: no cambia nada.
+  assert.equal((await Contenedores.renombrar(D, c1.id, "01", ANA)).contenedor.numero, "1");
+  await assert.rejects(
+    Contenedores.renombrar(D, "c0000000-0000-4000-8000-000000000099", "9", ANA),
+    (e) => e.codigo === "CONTENEDOR_NO_EXISTE",
+  );
+  bd.tablas.traslados_despachos[0].estado = "Pendiente_carga";
+  await assert.rejects(Contenedores.renombrar(D, c1.id, "9", ANA), (e) => e.statusCode === 409);
+  assert.equal(bd.tablas.traslados_contenedores.find((x) => x.id === c1.id).numero, "1");
+});
+
 /* ── FINALIZAR ─────────────────────────────────────────────────────────────── */
 
 test("no se finaliza con una canastilla abierta; el despacho sigue en recolección", async () => {
