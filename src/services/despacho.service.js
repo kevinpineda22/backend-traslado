@@ -388,14 +388,16 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
         ((estado === "En_recoleccion" && actual.estado === "Pendiente_carga") ||
           (estado === "Pendiente_carga" && !interno));
       if (!interno && (estado === "Pendiente_carga" || estado === "Recolectado") && actual.grupo_id) {
-        const { resuelta, motivo } = await Priorizacion.estadoResolucionParte(actual, { memo });
+        const { resuelta, motivo, soloCola } = await Priorizacion.estadoResolucionParte(actual, { memo });
         if (!resuelta) {
           const e = createError(
             409,
             `${motivo || "Esta parte todavía tiene productos de la cola sin resolver."} ` +
-              (estado === "Pendiente_carga"
-                ? "Usá «Terminé mi lista» o «Finalizó jornada» para soltar lo que te falta, o pedile al administrador que cierre la parte."
-                : "No se puede cargar el camión hasta que se resuelva."),
+              (estado !== "Pendiente_carga"
+                ? "No se puede cargar el camión hasta que se resuelva."
+                : soloCola
+                  ? "Pedí más renglones («+40» o «Pedir mi lista») para seguir con esta parte, o pedile al administrador que pase lo que falta a una parte nueva."
+                  : "Usá «Terminé mi lista» o «Finalizó jornada» para soltar lo que te falta, o pedile al administrador que cierre la parte."),
           );
           e.codigo = "PARTE_SIN_RESOLVER";
           throw e;

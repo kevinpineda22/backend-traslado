@@ -751,6 +751,8 @@ export async function estadoResolucionParte(parte, { memo } = {}) {
   return {
     resuelta: false,
     motivo: `Esta parte todavía tiene productos sin resolver. ${Resolucion.mensajeResolucion(r)}`,
+    // Solo cola (nadie retiene renglones sin tocar): el despachador debe pedir más, no soltar lo suyo.
+    soloCola: r.bloqueada_por.length === 0 && r.en_cola > 0,
   };
 }
 

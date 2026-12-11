@@ -317,6 +317,25 @@ test("F1: la transición MANUAL a Pendiente_carga de una parte agrupada sin reso
   assert.equal(motivoDe("1001"), null);
 });
 
+test("F1: parte sin resolver SOLO por la cola (nadie retiene renglones) -> 409 que pide más renglones, no «Terminé mi lista»", async () => {
+  sembrar();
+  bd.tablas.traslados_grupo_sesiones.push(sesion("bea@x.com", "activa"));
+  bd.tablas.traslados_items.push(
+    fila("1001", { cantidad_despachador: 4, asignado_a: "bea@x.com", recolectado_por: "bea@x.com" }),
+    fila("1002"),
+  );
+  await assert.rejects(Despacho.cambiarEstado(D, "Pendiente_carga"), (e) => {
+    assert.equal(e.statusCode, 409);
+    assert.equal(e.codigo, "PARTE_SIN_RESOLVER");
+    assert.match(e.message, /sin asignar en la cola/);
+    assert.match(e.message, /\+40/);
+    assert.match(e.message, /parte nueva/);
+    assert.doesNotMatch(e.message, /Terminé mi lista/);
+    return true;
+  });
+  assert.equal(bd.tablas.traslados_despachos[0].estado, "En_recoleccion");
+});
+
 test("F1: la transición manual de una parte agrupada YA resuelta sigue pasando", async () => {
   sembrar();
   bd.tablas.traslados_grupo_sesiones.push(sesion("ana@x.com", "terminada"));
