@@ -409,3 +409,45 @@ for (const [excepcion, codigo] of [
     assert.equal(llamadas("traslados_reclamar_extra").length, 1);
   });
 }
+
+/* ── 056: Cerrar traslado del despachador ─────────────────────────────────── */
+
+const PARTE = "d0000000-0000-4000-8000-000000000001";
+
+test("cerrarTraslado / conteoCerrarTraslado / reactivarParteCerrada: parámetros del contrato", async () => {
+  const resp = { parte_id: PARTE, estado: "Pendiente_carga", inactivo: false };
+  bd.rpcs.traslados_cerrar_traslado = async () => ({ data: resp, error: null });
+  bd.rpcs.traslados_cerrar_traslado_conteo = async () => ({ data: resp, error: null });
+  bd.rpcs.traslados_reactivar_parte_cerrada = async () => ({ data: resp, error: null });
+  assert.deepEqual(await Cola.cerrarTraslado({ grupoId: GRUPO, parteId: PARTE, usuario: "disp" }), resp);
+  assert.deepEqual(await Cola.conteoCerrarTraslado({ grupoId: GRUPO, parteId: PARTE }), resp);
+  assert.deepEqual(await Cola.reactivarParteCerrada({ grupoId: GRUPO, parteId: PARTE, admin: "adm" }), resp);
+  assert.deepEqual(llamadas("traslados_cerrar_traslado")[0].args, { p_grupo: GRUPO, p_parte: PARTE, p_usuario: "disp" });
+  assert.deepEqual(llamadas("traslados_cerrar_traslado_conteo")[0].args, { p_grupo: GRUPO, p_parte: PARTE });
+  assert.deepEqual(llamadas("traslados_reactivar_parte_cerrada")[0].args, { p_grupo: GRUPO, p_parte: PARTE, p_admin: "adm" });
+});
+
+test("cerrarTraslado: una respuesta sin parte_id lanza (no se confunde con éxito)", async () => {
+  bd.rpcs.traslados_cerrar_traslado = async () => ({ data: {}, error: null });
+  await assert.rejects(Cola.cerrarTraslado({ grupoId: GRUPO, parteId: PARTE, usuario: "disp" }), /formato inesperado/);
+});
+
+for (const [fn, rpc, excepcion, codigo, llamar] of [
+  ["cerrarTraslado", "traslados_cerrar_traslado", "TRASLADOS_PARTE_NO_CERRABLE", "PARTE_NO_CERRABLE",
+    (C) => C.cerrarTraslado({ grupoId: GRUPO, parteId: PARTE, usuario: "disp" })],
+  ["reactivarParteCerrada", "traslados_reactivar_parte_cerrada", "TRASLADOS_NO_REACTIVABLE", "NO_REACTIVABLE",
+    (C) => C.reactivarParteCerrada({ grupoId: GRUPO, parteId: PARTE, admin: "adm" })],
+  ["cerrarTraslado", "traslados_cerrar_traslado", "TRASLADOS_GRUPO_CERRADO", "GRUPO_CERRADO",
+    (C) => C.cerrarTraslado({ grupoId: GRUPO, parteId: PARTE, usuario: "disp" })],
+]) {
+  test(`${fn}: ${excepcion} -> HTTP 409 ${codigo} sin reintento`, async () => {
+    bd.rpcs[rpc] = async () => ({ data: null, error: { code: "P0001", message: excepcion } });
+    await assert.rejects(llamar(Cola), (e) => {
+      assert.equal(e.statusCode, 409);
+      assert.equal(e.codigo, codigo);
+      assert.equal(e.expose, true);
+      return true;
+    });
+    assert.equal(llamadas(rpc).length, 1);
+  });
+}

@@ -64,6 +64,17 @@ export const ERRORES_COLA = {
     "No se pudo obtener el listado en curso de la ruta. Reintentá cerrar el grupo.",
     "BORRADOR_NO_DISPONIBLE",
   ],
+  // 056 (Cerrar traslado del despachador): la parte ya no se puede cerrar / reactivar.
+  TRASLADOS_PARTE_NO_CERRABLE: [
+    409,
+    "La parte ya no se puede cerrar: está inactiva o ya no está en recolección. Actualizá la pantalla.",
+    "PARTE_NO_CERRABLE",
+  ],
+  TRASLADOS_NO_REACTIVABLE: [
+    409,
+    "La parte no se puede reactivar: tiene productos recolectados o no se cerró sin recolectar.",
+    "NO_REACTIVABLE",
+  ],
 };
 
 // 55P03 = lock_not_available: una función con `lock_timeout` esperó de más el lock del grupo
@@ -232,6 +243,55 @@ export async function cerrarParteResuelta({ grupoId, parteId }) {
     },
   );
   return data ? data.despacho : null;
+}
+
+/**
+ * Cerrar traslado del despachador (056): marca con `cerrado_sin_recolectar` todo lo sin tocar de la
+ * parte y la cierra a Pendiente_carga si hay algo recolectado; si no, la deja inactiva (reactivable).
+ * Todo en una transacción bajo el lock del grupo. Requiere la 056 (sin ella: 503 COLA_NO_DISPONIBLE).
+ * Errores: 400 USUARIO_VACIO, 404 GRUPO_NO_EXISTE / PARTE_NO_EXISTE, 409 GRUPO_CERRADO,
+ * PARTE_OTRO_GRUPO, PARTE_NO_CERRABLE, ESTADO_CAMBIADO, 503 COLA_OCUPADA.
+ * @returns {Promise<{parte_id: string, estado: string, inactivo: boolean, recolectados: number,
+ *   marcados: number, activos_afectados: number, usuarios_activos: string[], despacho: object}>}
+ */
+export function cerrarTraslado({ grupoId, parteId, usuario }) {
+  return llamarRpc(
+    "traslados_cerrar_traslado",
+    { p_grupo: grupoId, p_parte: parteId, p_usuario: usuario },
+    {
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.parte_id),
+    },
+  );
+}
+
+/**
+ * Conteos del cierre sin escribir, para el diálogo de confirmación (056).
+ * @returns {Promise<{parte_id: string, estado: string, inactivo: boolean, recolectados: number,
+ *   marcados: number, activos_afectados: number, usuarios_activos: string[], cierra: boolean}>}
+ */
+export function conteoCerrarTraslado({ grupoId, parteId }) {
+  return llamarRpc(
+    "traslados_cerrar_traslado_conteo",
+    { p_grupo: grupoId, p_parte: parteId },
+    {
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.parte_id),
+    },
+  );
+}
+
+/**
+ * Reactiva una parte congelada por `cerrarTraslado` (056): vuelve a la cola lo marcado.
+ * Errores: 409 NO_REACTIVABLE, GRUPO_CERRADO, PARTE_OTRO_GRUPO, 404 PARTE_NO_EXISTE.
+ * @returns {Promise<{parte_id: string, estado: string, inactivo: boolean, devueltos_a_cola: number, despacho: object}>}
+ */
+export function reactivarParteCerrada({ grupoId, parteId, admin }) {
+  return llamarRpc(
+    "traslados_reactivar_parte_cerrada",
+    { p_grupo: grupoId, p_parte: parteId, p_admin: admin },
+    {
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.parte_id),
+    },
+  );
 }
 
 /**
