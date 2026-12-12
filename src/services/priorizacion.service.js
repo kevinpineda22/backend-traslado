@@ -726,7 +726,7 @@ async function contextoEstricto(destino, memo) {
  * @returns {Promise<{resuelta: boolean, motivo?: string}>}
  * @throws 503 si en una parte agrupada no se puede determinar
  */
-export async function estadoResolucionParte(parte, { memo } = {}) {
+export async function estadoResolucionParte(parte, { memo, usuario } = {}) {
   const cab = typeof parte === "string" ? await leerCabeceraParte(parte) : parte;
   if (!cab?.grupo_id) return { resuelta: true };
   if (getFlujoPorDestino(String(cab.destino ?? "").trim())?.priorizacion !== true) {
@@ -736,9 +736,11 @@ export async function estadoResolucionParte(parte, { memo } = {}) {
   if (!(await contextoEstricto(cab.destino, memo))) return { resuelta: true };
 
   let r;
+  let propio = { estado: null, pendientes: 0 };
   try {
     const { filas, estados } = await leerEstadoDeResolucion(cab.grupo_id, [cab.id]);
     r = Resolucion.calcularResolucion(filas, estados);
+    propio = situacionDelUsuario(filas, estados, usuario);
   } catch (err) {
     console.error(`[priorizacion] no se pudo evaluar la resolución de la parte ${cab.id}: ${err.message}`);
     throw errorNegocio(
@@ -753,7 +755,20 @@ export async function estadoResolucionParte(parte, { memo } = {}) {
     motivo: `Esta parte todavía tiene productos sin resolver. ${Resolucion.mensajeResolucion(r)}`,
     // Solo cola (nadie retiene renglones sin tocar): el despachador debe pedir más, no soltar lo suyo.
     soloCola: r.bloqueada_por.length === 0 && r.en_cola > 0,
+    // Quien intenta cerrar: el estado de su sesión y sus renglones sin tocar EN ESTA parte.
+    estadoUsuario: propio.estado,
+    pendientesUsuario: propio.pendientes,
   };
+}
+
+/** Estado de la sesión más reciente de `usuario` y cuántos renglones sin tocar retiene en `filas`. */
+function situacionDelUsuario(filas, estados, usuario) {
+  const clave = String(usuario ?? "").trim().toLowerCase();
+  if (!clave) return { estado: null, pendientes: 0 };
+  const pendientes = (filas || []).filter(
+    (f) => String(f.asignado_a ?? "").trim().toLowerCase() === clave && DespachoModel.esMovibleAParte2(f),
+  ).length;
+  return { estado: estados.get(clave) ?? null, pendientes };
 }
 
 /** Cabecera mínima de una parte por id; un error de lectura es 503 (no se sabe si está agrupada). */

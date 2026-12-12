@@ -336,6 +336,40 @@ test("F1: parte sin resolver SOLO por la cola (nadie retiene renglones) -> 409 q
   assert.equal(bd.tablas.traslados_despachos[0].estado, "En_recoleccion");
 });
 
+test("F1: quien ya terminó su lista y toca Finalizar -> no se le sugiere «+40»; se le piden SUS pendientes de la parte", async () => {
+  sembrar();
+  bd.tablas.traslados_grupo_sesiones.push(sesion("bea@x.com", "terminada"));
+  bd.tablas.traslados_items.push(
+    fila("1001", { asignado_a: "bea@x.com" }),
+    fila("1002", { asignado_a: "BEA@x.com " }),
+    fila("1003", { cantidad_despachador: 4, asignado_a: "bea@x.com", recolectado_por: "bea@x.com" }),
+    fila("1004"),
+  );
+  await assert.rejects(Despacho.cambiarEstado(D, "Pendiente_carga", null, "Bea@x.com"), (e) => {
+    assert.equal(e.statusCode, 409);
+    assert.equal(e.codigo, "PARTE_SIN_RESOLVER");
+    assert.match(e.message, /Ya terminaste tu lista/);
+    assert.match(e.message, /Recorré tus 2 producto\(s\) pendiente\(s\)/);
+    assert.doesNotMatch(e.message, /\+40/);
+    return true;
+  });
+  assert.equal(bd.tablas.traslados_despachos[0].estado, "En_recoleccion");
+});
+
+test("F1: terminada sin pendientes propios -> solo avisa que la parte se cierra sola", async () => {
+  sembrar();
+  bd.tablas.traslados_grupo_sesiones.push(sesion("bea@x.com", "terminada"));
+  bd.tablas.traslados_items.push(
+    fila("1001", { cantidad_despachador: 4, asignado_a: "bea@x.com", recolectado_por: "bea@x.com" }),
+    fila("1002"),
+  );
+  await assert.rejects(Despacho.cambiarEstado(D, "Pendiente_carga", null, "bea@x.com"), (e) => {
+    assert.match(e.message, /Ya terminaste tu lista/);
+    assert.doesNotMatch(e.message, /Recorré tus/);
+    return true;
+  });
+});
+
 test("F1: la transición manual de una parte agrupada YA resuelta sigue pasando", async () => {
   sembrar();
   bd.tablas.traslados_grupo_sesiones.push(sesion("ana@x.com", "terminada"));

@@ -321,6 +321,27 @@ async function marcarAvisadoSiFueEnviado(id, aviso) {
  * pendiente y el cron la reintenta (ver requisicion.service), pero la bodega no
  * se queda trabada esperando a SIESA.
  */
+/**
+ * Qué hacer cuando el cierre manual de una parte agrupada se rechaza por estar sin resolver.
+ * Depende de quien toca «Finalizar»: quien ya terminó su lista no puede pedir más, así que no
+ * se le sugiere «+40»; lo útil es recorrer lo suyo antes de que la parte cierre.
+ */
+export function consejoCierre({ soloCola, estadoUsuario, pendientesUsuario = 0 }) {
+  if (estadoUsuario === "terminada") {
+    return (
+      "Ya terminaste tu lista: no hace falta volver a tocar «Finalizar». Lo que contaste quedó guardado " +
+      "y la parte se cierra sola cuando se reparta lo que falta (o cuando el administrador la cierre)." +
+      (pendientesUsuario > 0
+        ? ` Recorré tus ${pendientesUsuario} producto(s) pendiente(s) de esta parte antes de que cierre: si no, quedan como no encontrados.`
+        : "")
+    );
+  }
+  if (soloCola) {
+    return "Pedí más renglones («+40» o «Pedir mi lista») para seguir con esta parte, o pedile al administrador que pase lo que falta a una parte nueva.";
+  }
+  return "Usá «Terminé mi lista» o «Finalizó jornada» para soltar lo que te falta, o pedile al administrador que cierre la parte.";
+}
+
 export async function cambiarEstado(id, estado, firmaData, despachadorId = null, { interno = false } = {}) {
   // SIN candado de propiedad, ni siquiera al cerrar (→ Recolectado).
   //
@@ -388,16 +409,12 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
         ((estado === "En_recoleccion" && actual.estado === "Pendiente_carga") ||
           (estado === "Pendiente_carga" && !interno));
       if (!interno && (estado === "Pendiente_carga" || estado === "Recolectado") && actual.grupo_id) {
-        const { resuelta, motivo, soloCola } = await Priorizacion.estadoResolucionParte(actual, { memo });
-        if (!resuelta) {
+        const r = await Priorizacion.estadoResolucionParte(actual, { memo, usuario: despachadorId });
+        if (!r.resuelta) {
           const e = createError(
             409,
-            `${motivo || "Esta parte todavía tiene productos de la cola sin resolver."} ` +
-              (estado !== "Pendiente_carga"
-                ? "No se puede cargar el camión hasta que se resuelva."
-                : soloCola
-                  ? "Pedí más renglones («+40» o «Pedir mi lista») para seguir con esta parte, o pedile al administrador que pase lo que falta a una parte nueva."
-                  : "Usá «Terminé mi lista» o «Finalizó jornada» para soltar lo que te falta, o pedile al administrador que cierre la parte."),
+            `${r.motivo || "Esta parte todavía tiene productos de la cola sin resolver."} ` +
+              (estado !== "Pendiente_carga" ? "No se puede cargar el camión hasta que se resuelva." : consejoCierre(r)),
           );
           e.codigo = "PARTE_SIN_RESOLVER";
           throw e;
