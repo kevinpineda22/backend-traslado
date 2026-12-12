@@ -27,6 +27,9 @@ BEGIN
      OR to_regprocedure('traslados_item_sin_tocar(numeric, text, boolean)') IS NULL THEN
     RAISE EXCEPTION '055 necesita la 047 y la 054 de categoría aplicadas antes.';
   END IF;
+  IF pg_get_functiondef('traslados_repartir(uuid, text, integer, integer, integer)'::regprocedure) !~ '~sin grupo' THEN
+    RAISE EXCEPTION '055 va DESPUÉS de 054_priorizacion_por_categoria.sql: esa no está aplicada.';
+  END IF;
 END $$;
 
 CREATE OR REPLACE FUNCTION traslados_reclamar(
