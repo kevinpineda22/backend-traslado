@@ -1,5 +1,6 @@
 import { supabase } from "../config/supabase.js";
 import { despachadoEnUnd, MOTIVOS_FALTANTE } from "../models/Item.model.js";
+import { estaCerradoSinRecolectar } from "../config/motivos.js";
 import { nombreSede } from "../config/flujos.js";
 
 /* =============================================
@@ -352,6 +353,9 @@ export async function analitica({ dias, desde, hasta, sede } = {}) {
     if (!d || !ESTADOS_CON_RESULTADO.includes(d.estado)) return false;
     // Los renglones que el despachador nunca registró no son incumplimiento.
     if (it.cantidad_despachador == null) return false;
+    // 056: «Cerrado sin recolectar» no es incumplimiento ni faltante de inventario: nadie lo
+    // contó porque el despachador cerró el traslado. Fuera de TODA la analítica.
+    if (estaCerradoSinRecolectar(it)) return false;
     // Lo que agregó quien recibe no estaba en el pedido: no mide cumplimiento.
     return !it.agregado_por_auditor;
   });

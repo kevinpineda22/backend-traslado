@@ -2,6 +2,7 @@ import { supabase } from "../config/supabase.js";
 import * as ConteoModel from "./RecepcionConteo.model.js";
 import * as ColaModel from "./Cola.model.js";
 import { leerPorIds } from "../services/lecturaPaginada.js";
+import { estaCerradoSinRecolectar } from "../config/motivos.js";
 
 const TABLE = "traslados_despachos";
 
@@ -1598,7 +1599,13 @@ export async function findAllWithResumen(filters = {}) {
       const m = agg[item.despacho_id].motivos;
       m[item.motivo] = (m[item.motivo] || 0) + 1;
     }
-    if (item.agotado) {
+    // 056: «Cerrado sin recolectar» tiene su propio contador: no es agotado, ni pendiente, ni
+    // incompleto (nadie lo contó y el traslado ya se cerró).
+    if (estaCerradoSinRecolectar(item)) {
+      // Clave DISPERSA: solo aparece cuando hay alguno (el resto del contrato del resumen no cambia).
+      agg[item.despacho_id].cerrados_sin_recolectar =
+        (agg[item.despacho_id].cerrados_sin_recolectar || 0) + 1;
+    } else if (item.agotado) {
       agg[item.despacho_id].agotados++;
     } else if (item.cantidad_despachador == null) {
       agg[item.despacho_id].pendientes++;
@@ -1654,6 +1661,7 @@ async function avanceRecepcion(despachos, items) {
 
   const oculto = (it) =>
     it.agotado === true ||
+    estaCerradoSinRecolectar(it) || // 056: nunca viajó, aunque su cantidad siga en null
     (it.cantidad_despachador != null && Number(it.cantidad_despachador) === 0) ||
     it.siesa_omitido === true;
 
@@ -2237,6 +2245,24 @@ export async function findCabecera(id) {
     .maybeSingle();
   if (error) throw new Error(`Error al obtener el despacho: ${error.message}`);
   return data;
+}
+
+/**
+ * Marca de «Cerrar traslado» (056) de una parte: `{id, estado, inactivo, grupo_id, cerrado_sin_recolectar_at}`
+ * o null si no existe. Con `select("*")` a propósito: sin la 056 aplicada la columna no existe y pedirla
+ * por nombre fallaría; así simplemente llega `undefined` y el llamador sigue como siempre.
+ */
+export async function findMarcaCierreSinRecolectar(id) {
+  const { data, error } = await supabase.from(TABLE).select("*").eq("id", id).maybeSingle();
+  if (error) throw new Error(`Error al obtener la parte: ${error.message}`);
+  if (!data) return null;
+  return {
+    id: data.id,
+    estado: data.estado,
+    inactivo: data.inactivo === true,
+    grupo_id: data.grupo_id ?? null,
+    cerrado_sin_recolectar_at: data.cerrado_sin_recolectar_at ?? null,
+  };
 }
 
 /**

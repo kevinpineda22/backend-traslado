@@ -2,6 +2,13 @@ import { supabase } from "../config/supabase.js";
 import { createError } from "../middleware/errorHandler.js";
 import * as ContenedorModel from "./Contenedor.model.js";
 import { esMovibleAParte2 } from "./Despacho.model.js";
+import {
+  MOTIVO_CERRADO_SIN_RECOLECTAR,
+  MOTIVOS_SISTEMA,
+  estaCerradoSinRecolectar,
+} from "../config/motivos.js";
+
+export { MOTIVO_CERRADO_SIN_RECOLECTAR, MOTIVOS_SISTEMA, estaCerradoSinRecolectar };
 
 const TABLE = "traslados_items";
 
@@ -13,6 +20,8 @@ export const MOTIVOS_FALTANTE = [
   "corta_fecha_vencido",
   "en_custodia",
 ];
+
+// 056: «cerrado_sin_recolectar» NO está en MOTIVOS_FALTANTE a propósito (ver config/motivos.js).
 
 /**
  * Motivos que exigen una nota escrita por quien los marca (`motivo_nota`).
@@ -189,6 +198,8 @@ export async function estadisticasMotivos() {
  * @throws 409 RENGLON_TOMADO si el renglón ya lo está contando otra persona
  * @throws 409 ASIGNADO_A_OTRO (con `exigirAsignacion`) si el renglón no es de quien escribe
  * @throws 409 RENGLON_FUERA_DEL_DESPACHO si el renglón no es (o dejó de ser) del despacho
+ * @throws 409 RENGLON_CERRADO si el renglón quedó «cerrado sin recolectar» (056): ninguna escritura
+ *   lo pisa, tampoco un sync offline tardío
  */
 export async function updateCantidadDespachador(itemId, cantidad, agotado = false, motivo = null, nueva_um = null, nueva_cant_admin = null, nuevo_factor = null, recolectadoPor = null, despachoId = null, cantidadSuelta = null, motivoNota = null, { exigirAsignacion = false, conteo = null } = {}) {
   const pedidoEscritura = { itemId, cantidad, agotado, motivo, nueva_um, nueva_cant_admin, nuevo_factor, recolectadoPor, despachoId, cantidadSuelta, motivoNota, exigirAsignacion, conteo };
@@ -285,7 +296,7 @@ async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo,
     .select(
       exigirAsignacion
         ? "cantidad_admin, unidad_medida, factor, recolectado_por, despacho_id, cantidad_despachador, motivo, agotado, asignado_a"
-        : "cantidad_admin, unidad_medida, factor, recolectado_por, despacho_id, cantidad_despachador",
+        : "cantidad_admin, unidad_medida, factor, recolectado_por, despacho_id, cantidad_despachador, motivo",
     )
     .eq("id", itemId);
   if (despachoId) lectura = lectura.eq("despacho_id", despachoId);
@@ -297,6 +308,18 @@ async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo,
   if (!item) {
     if (despachoId) throw renglonFueraDelDespacho(itemId, despachoId);
     throw createError(404, "Item no encontrado");
+  }
+
+  // 056: un renglón cerrado sin recolectar es definitivo. Va ANTES de los chequeos de dueño y de
+  // asignación: da igual de quién sea, nadie lo escribe (el front lo trata como rechazo permanente).
+  if (estaCerradoSinRecolectar(item)) {
+    const e = createError(
+      409,
+      "Este producto quedó cerrado sin recolectar: el traslado ya se cerró. No se guardó nada sobre él.",
+    );
+    e.codigo = "RENGLON_CERRADO";
+    e.item_id = itemId;
+    throw e;
   }
 
   // El dueño del renglón se compara normalizado: el correo puede venir con otra
@@ -452,6 +475,12 @@ async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo,
         ? escritura.is("recolectado_por", null)
         : escritura.eq("recolectado_por", item.recolectado_por);
   }
+  // Atada también al motivo leído: si el cierre del traslado (056) marcó el renglón entre la lectura
+  // y esta escritura, no matchea, se relee y se rechaza con RENGLON_CERRADO (nunca se pisa).
+  escritura =
+    item.motivo == null
+      ? escritura.is("motivo", null)
+      : escritura.eq("motivo", item.motivo);
   // Atada también a la asignación leída: si un swap (traslados_liberar) reasigna el renglón
   // entre la lectura y esta escritura, no matchea, se relee y se rechaza con ASIGNADO_A_OTRO.
   if (exigirAsignacion) {

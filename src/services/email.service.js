@@ -90,6 +90,14 @@ export const DESTINATARIOS = {
   // Inventarios YA NO va acá: recibe los manifiestos del día en el resumen de las
   // 23:00 (ver sinInventarios). Quedan los que necesitan el PDF en el momento.
   manifiesto: lista(process.env.TRASLADOS_MAIL_MANIFIESTO, "Sgdanilo16@gmail.com"),
+
+  // «CERRAR TRASLADO» del despachador (056): aviso de que una parte se cerró sin completar. Lista
+  // propia y NO `inventarios` (esa se filtra por política con `sinInventarios`): este aviso es
+  // puntual y accionable, por eso inventarios lo recibe aquí aunque no reciba el resto en el momento.
+  cierreSinCompletar: lista(
+    process.env.TRASLADOS_MAIL_CIERRE_SIN_COMPLETAR,
+    "inventarios@merkahorrosas.com,logistica@merkahorrosas.com",
+  ),
 };
 
 /**

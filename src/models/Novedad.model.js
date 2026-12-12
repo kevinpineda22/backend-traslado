@@ -1,6 +1,7 @@
 import { supabase } from "../config/supabase.js";
 import { nombreSede } from "../config/flujos.js";
 import { MOTIVOS_FALTANTE, despachadoEnUnd } from "./Item.model.js";
+import { MOTIVOS_SISTEMA } from "../config/motivos.js";
 
 const TABLE = "traslados_items";
 
@@ -36,6 +37,10 @@ const TIPO_PUBLICO = {
   inventario_inflado: { tipo: "INVENTARIO_FANTASMA", etiqueta: "Inventario Fantasma" },
   corta_fecha_vencido: { tipo: "CORTA_FECHA_VENCIDO", etiqueta: "Corta fecha/Vencido" },
   en_custodia: { tipo: "EN_CUSTODIA", etiqueta: "En custodia" },
+  // 056: lo escribe el sistema al cerrar el traslado. NO es una novedad de inventario: se puede
+  // pedir expresamente (`tipo=CERRADO_SIN_RECOLECTAR`) pero no sale en el feed por defecto ni en el
+  // catálogo de `tiposNovedad()`.
+  cerrado_sin_recolectar: { tipo: "CERRADO_SIN_RECOLECTAR", etiqueta: "Cerrado sin recolectar" },
 };
 
 /** Tipo público → motivo en BD. Se deriva para que no puedan desincronizarse. */
@@ -169,9 +174,13 @@ export async function listarNovedades(f = {}) {
   // cuántas páginas pedir, y un segundo round-trip para contar duplicaría el costo.
   let q = supabase.from(TABLE).select(COLUMNAS, { count: "exact" });
 
-  const motivos = (f.motivos || []).filter((m) => MOTIVOS_FALTANTE.includes(m));
+  const motivos = (f.motivos || []).filter(
+    (m) => MOTIVOS_FALTANTE.includes(m) || MOTIVOS_SISTEMA.includes(m),
+  );
+  // Sin filtro: SOLO los faltantes reales. `.not("motivo", "is", null)` incluiría los motivos del
+  // sistema (cerrado_sin_recolectar), que no son novedades de inventario.
   if (motivos.length > 0) q = q.in("motivo", motivos);
-  else q = q.not("motivo", "is", null);
+  else q = q.in("motivo", MOTIVOS_FALTANTE);
 
   if (f.codigo_item) q = q.eq("codigo_item", String(f.codigo_item).trim());
 

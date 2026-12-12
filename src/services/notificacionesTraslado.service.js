@@ -7,6 +7,7 @@ import {
 } from "./email.service.js";
 import { nombreSede } from "../config/flujos.js";
 import { fechaHoraLegible } from "../config/tiempo.js";
+import { estaCerradoSinRecolectar } from "../config/motivos.js";
 import {
   MARCA,
   encabezadoMarca,
@@ -39,7 +40,15 @@ const MOTIVO_LABEL = {
   inventario_inflado: "Inventario Fantasma",
   corta_fecha_vencido: "Corta fecha/Vencido",
   en_custodia: "En custodia",
+  // 056: lo escribe el sistema al cerrar el traslado; NO es un faltante (ver esFaltante).
+  cerrado_sin_recolectar: "Cerrado sin recolectar",
 };
+
+/**
+ * ¿El renglón es un faltante reportable? Tiene motivo y no es «Cerrado sin recolectar»: ese lo puso
+ * el sistema al cerrar el traslado y no es un faltante de inventario (no va a compras ni inventarios).
+ */
+const esFaltante = (it) => Boolean(it?.motivo) && !estaCerradoSinRecolectar(it);
 
 /** Motivo legible + la nota de quien lo marcó, si la hay ("En custodia: <nota>"). */
 const motivoConNota = (it) => {
@@ -167,7 +176,7 @@ function filasCierre(items) {
  */
 export async function notificarCierreRecoleccion(despacho) {
   const items = despacho?.traslados_items || [];
-  const conFaltante = items.filter((it) => it.motivo);
+  const conFaltante = items.filter(esFaltante);
   const ruta = `${nombreSede(despacho.origen)} → ${nombreSede(despacho.destino)}`;
   const resumen = conFaltante.length
     ? `${conFaltante.length} de ${items.length} producto(s) van con faltante.`
@@ -195,7 +204,7 @@ export async function notificarCierreRecoleccion(despacho) {
  * @param {object} despacho - cabecera + `traslados_items` (con `motivo`)
  */
 export async function notificarFaltantesRecoleccion(despacho) {
-  const items = (despacho?.traslados_items || []).filter((it) => it.motivo);
+  const items = (despacho?.traslados_items || []).filter(esFaltante);
   if (items.length === 0) return { enviados: 0, inflados: 0, resultados: {} };
 
   const rutaResumen = `${nombreSede(despacho.origen)} → ${nombreSede(despacho.destino)}`;
@@ -244,6 +253,7 @@ export const DECISION_LABEL = {
 /** ¿El ítem salió de origen? Misma regla que despacho.service.noSalioDeOrigen. */
 function salioDeOrigen(it) {
   if (it.agotado === true) return false;
+  if (estaCerradoSinRecolectar(it)) return false;
   if (it.cantidad_despachador != null && Number(it.cantidad_despachador) === 0) return false;
   return true;
 }
@@ -545,6 +555,146 @@ export async function notificarRecoleccionCerrada(despacho) {
   );
 
   return { cierre: Boolean(cierre?.success), faltantes: faltantes?.enviados ?? 0 };
+}
+
+/* =============================================
+   «Cerrar traslado» del despachador (056)
+
+   Aviso de que una parte de Llano se cerró SIN completar: lo recolectado sigue su camino y lo que
+   nadie tocó quedó «Cerrado sin recolectar». Va a inventarios y logística (DESTINATARIOS.cierreSinCompletar).
+   Best-effort: nunca lanza ni revierte el cierre.
+   ============================================= */
+
+const TD = "padding:6px 10px;border:1px solid #e2e8f0;";
+
+/** Cantidad con su unidad de medida ("12 UND", "3 P25"); sin unidad, solo el número. */
+const cantidadConUm = (cantidad, it) =>
+  `${num(cantidad)}${it?.unidad_medida ? ` ${esc(it.unidad_medida)}` : ""}`;
+
+function tablaProductos({ titulo, color, filas, vacio }) {
+  const cuerpo = filas.length
+    ? filas.join("")
+    : `<tr><td colspan="3" style="${TD}color:${MARCA.textoSuave};">${esc(vacio)}</td></tr>`;
+  return `
+    <p style="margin:18px 0 6px;font-size:13px;font-weight:700;color:${color};">${esc(titulo)}</p>
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0"
+           style="border-collapse:collapse;width:100%;font-size:13px;">
+      <thead><tr style="background:${MARCA.medio};color:${MARCA.blanco};">
+        <th style="padding:9px 10px;font-size:11px;text-align:left;">ÍTEM</th>
+        <th style="padding:9px 10px;font-size:11px;text-align:left;">PRODUCTO</th>
+        <th style="padding:9px 10px;font-size:11px;text-align:center;">CANTIDAD</th>
+      </tr></thead>
+      <tbody>${cuerpo}</tbody>
+    </table>`;
+}
+
+/**
+ * Separa los renglones de una parte cerrada: lo que SALIÓ (cantidad recolectada > 0) y lo que quedó
+ * «Cerrado sin recolectar». El resto (agotados, en cero con motivo, etc.) no se lista.
+ */
+export function partirRenglonesCierre(items) {
+  const lista = items || [];
+  return {
+    enviados: lista.filter((it) => !estaCerradoSinRecolectar(it) && Number(it.cantidad_despachador) > 0),
+    faltantes: lista.filter(estaCerradoSinRecolectar),
+  };
+}
+
+/**
+ * HTML del correo «Traslado cerrado sin completar». Se exporta aparte para poder verlo sin enviarlo.
+ *
+ * @param {object} despacho - cabecera + `traslados_items` (parte_num, origen, destino, id)
+ * @param {{usuario: string, cerradoAt?: string|Date, inactivo?: boolean}} cierre - `inactivo`: la parte
+ *   quedó congelada porque no se recolectó nada (se puede reactivar desde el Monitor)
+ */
+export function htmlTrasladoCerradoSinCompletar(despacho, { usuario, cerradoAt, inactivo = false } = {}) {
+  const { enviados, faltantes } = partirRenglonesCierre(despacho?.traslados_items);
+  const ruta = `${nombreSede(despacho.origen)} → ${nombreSede(despacho.destino)}`;
+  const parte = despacho.parte_num ?? 1;
+  const cuando = fechaHoraLegible(cerradoAt || Date.now());
+  const intro = inactivo
+    ? "El despachador cerró esta parte sin recolectar nada: no se envió ningún producto. La parte quedó inactiva y se puede reactivar desde el Monitor."
+    : `El despachador cerró esta parte sin completarla: ${enviados.length} producto(s) se enviaron y ${faltantes.length} quedaron «Cerrado sin recolectar».`;
+
+  const filasEnviados = enviados.map(
+    (it) => `
+      <tr>
+        ${celdaCodigo(it)}
+        <td style="${TD}">${esc(it.descripcion || "—")}</td>
+        <td style="${TD}text-align:center;">${cantidadConUm(it.cantidad_despachador, it)}</td>
+      </tr>`,
+  );
+  const filasFaltantes = faltantes.map(
+    (it) => `
+      <tr>
+        ${celdaCodigo(it)}
+        <td style="${TD}">${esc(it.descripcion || "—")}</td>
+        <td style="${TD}text-align:center;">${cantidadConUm(it.cantidad_admin, it)}</td>
+      </tr>`,
+  );
+
+  return envolverMarca(`
+    ${encabezadoMarca({ titulo: "Traslado cerrado sin completar", acento: MARCA.ambar })}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+      <tr>
+        <td style="padding:20px 26px 8px;">
+          <p style="margin:0 0 14px;font-size:14px;line-height:1.6;color:${MARCA.texto};">${esc(intro)}</p>
+          <table role="presentation" cellpadding="0" cellspacing="0" border="0"
+                 style="margin:0 0 6px;background:${MARCA.fondo};border-radius:10px;padding:4px 14px;width:100%;">
+            <tr><td style="padding:8px 14px 2px;">
+              <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+                ${filaDato("Ruta", esc(ruta), true)}
+                ${filaDato("Parte", esc(String(parte)))}
+                ${filaDato("Cerrado por", esc(usuario || "—"))}
+                ${filaDato("Fecha", esc(cuando))}
+                ${filaDato("Despacho", `<span style="font-family:monospace;font-size:11px;">${esc(String(despacho.id))}</span>`)}
+              </table>
+            </td></tr>
+          </table>
+          ${tablaProductos({
+            titulo: `Productos enviados (${enviados.length})`,
+            color: "#16a34a",
+            filas: filasEnviados,
+            vacio: "No se envió ningún producto.",
+          })}
+          ${tablaProductos({
+            titulo: `Productos «Cerrado sin recolectar» (${faltantes.length})`,
+            color: "#dc2626",
+            filas: filasFaltantes,
+            vacio: "Ninguno.",
+          })}
+        </td>
+      </tr>
+    </table>
+    ${pieMarca("Lo marcado «Cerrado sin recolectar» no cuenta como faltante de inventario.")}
+  `);
+}
+
+/**
+ * Avisa que una parte se cerró sin completar. Best-effort: nunca lanza.
+ * @param {object} despacho - cabecera + `traslados_items` (leída DESPUÉS del cierre)
+ * @param {{usuario: string, cerradoAt?: string|Date, inactivo?: boolean}} cierre
+ * @returns {Promise<{enviado: boolean}>}
+ */
+export async function notificarTrasladoCerradoSinCompletar(despacho, cierre = {}) {
+  try {
+    if (!emailConfigurado()) {
+      console.error(
+        `[traslados] ⚠️ despacho ${despacho?.id} cerrado sin completar SIN notificar: falta configurar EMAIL_USER/EMAIL_PASS`,
+      );
+      return { enviado: false };
+    }
+    const ruta = `${nombreSede(despacho.origen)} → ${nombreSede(despacho.destino)}`;
+    const r = await sendEmail({
+      to: DESTINATARIOS.cierreSinCompletar,
+      subject: `Traslado cerrado sin completar — Parte ${despacho.parte_num ?? 1} ${ruta}`,
+      html: htmlTrasladoCerradoSinCompletar(despacho, cierre),
+    });
+    return { enviado: Boolean(r?.success) };
+  } catch (err) {
+    console.error("[traslados] correo de cierre sin completar falló:", err.message);
+    return { enviado: false };
+  }
 }
 
 /**

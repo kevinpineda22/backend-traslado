@@ -4,6 +4,7 @@ import * as ContenedorModel from "../models/Contenedor.model.js";
 import { createError } from "../middleware/errorHandler.js";
 import * as Priorizacion from "./priorizacion.service.js";
 import { escritorPuedeEscribir } from "../models/Item.model.js";
+import { estaCerradoSinRecolectar } from "../config/motivos.js";
 
 /* =============================================
    CONTENEDORES — el despachador agrupa lo que despacha (migración 037)
@@ -317,6 +318,12 @@ export async function asignar(despachoId, despachadorId, asignaciones = []) {
         "RENGLON_FUERA_DEL_DESPACHO",
         "Este producto ya no es parte de este traslado (se movió a otra parte o se quitó).",
       );
+      continue;
+    }
+
+    // 056: un renglón cerrado sin recolectar es definitivo; una canastilla tardía no lo pisa.
+    if (estaCerradoSinRecolectar(r)) {
+      rechazar(a, "RENGLON_CERRADO", "Este producto quedó cerrado sin recolectar: el traslado ya se cerró.");
       continue;
     }
 

@@ -15,6 +15,8 @@ import {
   enviarInciertoSiesa,
   enviarManifiestoCarga,
 } from "./notificacionesTraslado.service.js";
+// Namespace: los tests mockean este módulo con una lista fija de exports (ver más abajo el enganche 056).
+import * as NotificacionesCierre from "./notificacionesTraslado.service.js";
 import { enviarRequisicion } from "./requisicion.service.js";
 import { consultaConfigurada } from "./siesaTransito.consulta.js";
 import { getStockLote } from "./siesaStock.service.js";
@@ -32,6 +34,7 @@ import * as GruposService from "./grupos.service.js";
 import * as SiesaService from "./siesa.service.js";
 import { getFlujoPorDestino, esFlujoAbc } from "../config/flujos.js";
 import { fechaHoraLegible } from "../config/tiempo.js";
+import { estaCerradoSinRecolectar } from "../config/motivos.js";
 import { analitica as calcularAnalitica } from "./analitica.service.js";
 import ExcelJS from "exceljs";
 
@@ -342,6 +345,172 @@ export function consejoCierre({ soloCola, estadoUsuario, pendientesUsuario = 0 }
   return "Usá «Terminé mi lista» o «Finalizó jornada» para soltar lo que te falta, o pedile al administrador que cierre la parte.";
 }
 
+/**
+ * Efectos posteriores al paso de una parte a Pendiente_carga: auto-clasificación del flujo ABC
+ * (surtido parcial, agotado, inventario fantasma) y correo de cierre de recolección. Se usa tanto
+ * en `cambiarEstado` como en «Cerrar traslado» del despachador (que escribe el estado por RPC).
+ * Best-effort: nunca revierte el cierre. Una fila con `motivo` (p. ej. cerrado_sin_recolectar) o
+ * `agotado` no se re-clasifica jamás.
+ *
+ * @param {string} id - id de la parte ya en Pendiente_carga
+ * @param {{alcance?: ((item: object) => boolean)|null}} [opts] - alcance de la cola (R8.1)
+ */
+export async function efectosPostCierreRecoleccion(id, { alcance = null } = {}) {
+  // #4 — Flujo Llano (00301→00401): el despachador NO elige motivos (el front le
+  // oculta el selector), así que los pone el sistema. Los tres del maestro:
+  //   · no se recolectó y no hay stock  → Agotado (sin_stock)
+  //   · no se recolectó pero HAY stock  → Inventario Fantasma (inventario_inflado)
+  //   · se recolectó menos de lo pedido → Surtido parcial (surtido_parcial)
+  //
+  // Corre acá y no en `Recolectado` porque es una consecuencia de HABER
+  // TERMINADO DE CONTAR, no de que el camión se haya ido: lo que quedó pendiente
+  // ya no se va a recolectar. Además se consulta el stock en vivo, y cuanto más
+  // cerca del conteo, más fiel es. Igual queda resuelto antes del cierre, así que
+  // los correos y SIESA lo siguen viendo hecho.
+  //
+  // Best-effort: si falla, los pendientes quedan como están y el despacho igual
+  // avanza.
+  try {
+    const despacho = await DespachoModel.findById(id);
+    // Por LÓGICA y no por nombre: Machado se comporta igual que Llano.
+    if (esFlujoAbc(despacho.flujo)) {
+      // QUÉ CUENTA COMO PENDIENTE — no alcanza con `cantidad_despachador == null`.
+      //
+      // El front, un paso antes de este cambio de estado, llama a /recolectar con
+      // TODOS los renglones del despacho, incluidos los que nadie tocó, y esos
+      // viajan en 0. O sea: para cuando corre esta clasificación ya no queda un
+      // solo `null` y el filtro viejo encontraba SIEMPRE cero pendientes. Por eso
+      // no aparecía ni un motivo automático — ni Agotado ni Inventario Fantasma.
+      //
+      // Un 0 SIN motivo y sin `agotado` es exactamente lo mismo que un null: nadie
+      // recolectó ese ítem. Un 0 CON motivo ya lo clasificó una persona y no se
+      // toca — la decisión del despachador manda sobre la automática.
+      //
+      // ALCANCE DE LA COLA (spec R8.1): `alcance` se calculó ANTES de avanzar el estado (ver
+      // arriba). En una parte AGRUPADA con la priorización encendida solo se clasifican los sin
+      // tocar de quien declaró terminar (o varados de una sesión liberada); nunca los de la cola
+      // ni los de una sesión activa. `null` = como siempre (Machado, despachos sueltos y bandera
+      // apagada).
+      let pendientes = [];
+      // El tercer motivo del maestro: se recolectó ALGO, pero menos de lo pedido.
+      // No depende del stock en vivo (por definición había algo en la góndola), así
+      // que se resuelve sin consultar SIESA. Sin esta rama, el flujo llano solo
+      // sabía marcar los faltantes totales y los renglones a medias quedaban sin
+      // motivo — que es la mitad de los faltantes que ve compras.
+      //
+      // Va en SU PROPIO try y ANTES de los pendientes: un fallo al decidir o clasificar los
+      // pendientes (alcance, stock) nunca debe dejar los parciales sin su motivo.
+      //
+      // Con el ALCANCE de la cola (R8.1) lo único que se protege es lo contado a medias que sostiene
+      // una sesión ACTIVA (su dueño sigue trabajando). Todo otro conteo parcial (terminada, liberada,
+      // legado sin asignado_a) es un hecho y se marca. `alcance` null = como siempre.
+      const parciales = (despacho.traslados_items || []).filter((it) => {
+        if (it.motivo || it.agotado) return false;
+        if (alcance?.sostenidoPorActiva?.(it)) return false;
+        const recogido = Number(it.cantidad_despachador);
+        const pedido = Number(it.cantidad_admin) || 0;
+        return recogido > 0 && pedido > 0 && recogido < pedido;
+      });
+      try {
+        // Escrituras del SISTEMA (sin dueño), acotadas a este despacho igual que
+        // las de una persona.
+        await enParalelo(parciales, (item) =>
+          ItemModel.updateCantidadDespachador(
+            item.id,
+            Number(item.cantidad_despachador),
+            false,
+            "surtido_parcial",
+            null,
+            null,
+            null,
+            null,
+            id,
+          ),
+        );
+      } catch (err) {
+        console.error(`[despacho] llano ${id}: el surtido parcial no se pudo marcar:`, err.message);
+      }
+
+      pendientes = (despacho.traslados_items || []).filter(
+        (it) =>
+          !it.motivo &&
+          !it.agotado &&
+          (it.cantidad_despachador == null || Number(it.cantidad_despachador) === 0) &&
+          (!alcance || alcance(it)),
+      );
+
+      if (pendientes.length > 0) {
+        const stock = await getStockLote({
+          sede: despacho.origen,
+          items: pendientes.map((it) => it.codigo_item),
+        });
+        // UN FALLO DE LA CONSULTA NO ES UN CERO.
+        //
+        // `getStockLote` devuelve `{ disponible: 0, error: true }` cuando SIESA no
+        // contesta —un 401 de permisos sobre la consulta estándar, por ejemplo—, y
+        // leer ese 0 como "no hay stock" marcaba TODOS los pendientes como Agotado.
+        // Eso no es un motivo mal puesto: es inventar la novedad que compras y la
+        // API de integraciones leen como verdad, y borra por completo el caso
+        // Inventario Fantasma — que es justo el que hay que perseguir.
+        //
+        // Sin dato no se clasifica. El renglón queda sin motivo y lo resuelve una
+        // persona, como antes de que existiera esta automatización.
+        let sinDato = 0;
+        const porClasificar = [];
+        for (const item of pendientes) {
+          const s = stock[item.codigo_item];
+          if (!s || s.error) {
+            sinDato++;
+            continue;
+          }
+          porClasificar.push({ item, agotado: Number(s.disponible ?? 0) <= 0 });
+        }
+        // Sin stock → Agotado; hay stock pero no se recolectó → Fantasma.
+        await enParalelo(porClasificar, ({ item, agotado }) =>
+          agotado
+            ? ItemModel.updateCantidadDespachador(item.id, 0, true, "sin_stock", null, null, null, null, id)
+            : ItemModel.updateCantidadDespachador(item.id, 0, false, "inventario_inflado", null, null, null, null, id),
+        );
+        if (sinDato > 0) {
+          console.error(
+            `[despacho] llano ${id}: ${sinDato} faltante(s) SIN clasificar — la consulta ` +
+              `de stock a SIESA falló. Revisar permisos de la consulta estándar.`,
+          );
+        }
+      }
+
+      console.log(
+        `[despacho] llano ${id}: auto-clasificados ${pendientes.length} faltante(s) total(es) ` +
+          `y ${parciales.length} parcial(es)`,
+      );
+    }
+  } catch (err) {
+    console.error("[despacho] auto-marcado #4 falló (no bloquea):", err.message);
+  }
+
+  // Correo de cierre de recolección (cierre + faltantes + inflado): sale ACÁ, al
+  // TERMINAR DE CONTAR, no al cargar el camión. Antes esperaba a `Recolectado` y
+  // compras/inventarios se enteraban de los faltantes recién cuando el transporte
+  // llegaba —horas después—; moverlo acá los avisa apenas cierra la recolección.
+  //
+  // Va DESPUÉS de la auto-clasificación del flujo llano (arriba) para que los
+  // motivos automáticos ya estén puestos y el correo los muestre. Se relee el
+  // despacho para tomar esos motivos recién escritos.
+  //
+  // SIESA y el correo del manifiesto (PDF) NO se movieron: siguen colgando de
+  // `Recolectado` (subir camión), porque reflejan que la mercancía salió DE
+  // VERDAD en el camión. Best-effort: nunca revierte el cierre del conteo.
+  //
+  // Se REENVÍA si el despachador vuelve a recolección y re-finaliza: el correo
+  // lleva siempre el estado más reciente del conteo (decisión de negocio).
+  try {
+    const despacho = await DespachoModel.findById(id);
+    await notificarRecoleccionCerrada(despacho);
+  } catch (err) {
+    console.error("[despacho] notificación de cierre falló:", err.message);
+  }
+}
+
 export async function cambiarEstado(id, estado, firmaData, despachadorId = null, { interno = false } = {}) {
   // SIN candado de propiedad, ni siquiera al cerrar (→ Recolectado).
   //
@@ -458,161 +627,7 @@ export async function cambiarEstado(id, estado, firmaData, despachadorId = null,
     await FirmaModel.create({ despacho_id: id, rol, firma_data: firmaData });
   }
 
-  if (estado === "Pendiente_carga") {
-    // #4 — Flujo Llano (00301→00401): el despachador NO elige motivos (el front le
-    // oculta el selector), así que los pone el sistema. Los tres del maestro:
-    //   · no se recolectó y no hay stock  → Agotado (sin_stock)
-    //   · no se recolectó pero HAY stock  → Inventario Fantasma (inventario_inflado)
-    //   · se recolectó menos de lo pedido → Surtido parcial (surtido_parcial)
-    //
-    // Corre acá y no en `Recolectado` porque es una consecuencia de HABER
-    // TERMINADO DE CONTAR, no de que el camión se haya ido: lo que quedó pendiente
-    // ya no se va a recolectar. Además se consulta el stock en vivo, y cuanto más
-    // cerca del conteo, más fiel es. Igual queda resuelto antes del cierre, así que
-    // los correos y SIESA lo siguen viendo hecho.
-    //
-    // Best-effort: si falla, los pendientes quedan como están y el despacho igual
-    // avanza.
-    try {
-      const despacho = await DespachoModel.findById(id);
-      // Por LÓGICA y no por nombre: Machado se comporta igual que Llano.
-      if (esFlujoAbc(despacho.flujo)) {
-        // QUÉ CUENTA COMO PENDIENTE — no alcanza con `cantidad_despachador == null`.
-        //
-        // El front, un paso antes de este cambio de estado, llama a /recolectar con
-        // TODOS los renglones del despacho, incluidos los que nadie tocó, y esos
-        // viajan en 0. O sea: para cuando corre esta clasificación ya no queda un
-        // solo `null` y el filtro viejo encontraba SIEMPRE cero pendientes. Por eso
-        // no aparecía ni un motivo automático — ni Agotado ni Inventario Fantasma.
-        //
-        // Un 0 SIN motivo y sin `agotado` es exactamente lo mismo que un null: nadie
-        // recolectó ese ítem. Un 0 CON motivo ya lo clasificó una persona y no se
-        // toca — la decisión del despachador manda sobre la automática.
-        //
-        // ALCANCE DE LA COLA (spec R8.1): `alcance` se calculó ANTES de avanzar el estado (ver
-        // arriba). En una parte AGRUPADA con la priorización encendida solo se clasifican los sin
-        // tocar de quien declaró terminar (o varados de una sesión liberada); nunca los de la cola
-        // ni los de una sesión activa. `null` = como siempre (Machado, despachos sueltos y bandera
-        // apagada).
-        let pendientes = [];
-        // El tercer motivo del maestro: se recolectó ALGO, pero menos de lo pedido.
-        // No depende del stock en vivo (por definición había algo en la góndola), así
-        // que se resuelve sin consultar SIESA. Sin esta rama, el flujo llano solo
-        // sabía marcar los faltantes totales y los renglones a medias quedaban sin
-        // motivo — que es la mitad de los faltantes que ve compras.
-        //
-        // Va en SU PROPIO try y ANTES de los pendientes: un fallo al decidir o clasificar los
-        // pendientes (alcance, stock) nunca debe dejar los parciales sin su motivo.
-        //
-        // Con el ALCANCE de la cola (R8.1) lo único que se protege es lo contado a medias que sostiene
-        // una sesión ACTIVA (su dueño sigue trabajando). Todo otro conteo parcial (terminada, liberada,
-        // legado sin asignado_a) es un hecho y se marca. `alcance` null = como siempre.
-        const parciales = (despacho.traslados_items || []).filter((it) => {
-          if (it.motivo || it.agotado) return false;
-          if (alcance?.sostenidoPorActiva?.(it)) return false;
-          const recogido = Number(it.cantidad_despachador);
-          const pedido = Number(it.cantidad_admin) || 0;
-          return recogido > 0 && pedido > 0 && recogido < pedido;
-        });
-        try {
-          // Escrituras del SISTEMA (sin dueño), acotadas a este despacho igual que
-          // las de una persona.
-          await enParalelo(parciales, (item) =>
-            ItemModel.updateCantidadDespachador(
-              item.id,
-              Number(item.cantidad_despachador),
-              false,
-              "surtido_parcial",
-              null,
-              null,
-              null,
-              null,
-              id,
-            ),
-          );
-        } catch (err) {
-          console.error(`[despacho] llano ${id}: el surtido parcial no se pudo marcar:`, err.message);
-        }
-
-        pendientes = (despacho.traslados_items || []).filter(
-          (it) =>
-            !it.motivo &&
-            !it.agotado &&
-            (it.cantidad_despachador == null || Number(it.cantidad_despachador) === 0) &&
-            (!alcance || alcance(it)),
-        );
-
-        if (pendientes.length > 0) {
-          const stock = await getStockLote({
-            sede: despacho.origen,
-            items: pendientes.map((it) => it.codigo_item),
-          });
-          // UN FALLO DE LA CONSULTA NO ES UN CERO.
-          //
-          // `getStockLote` devuelve `{ disponible: 0, error: true }` cuando SIESA no
-          // contesta —un 401 de permisos sobre la consulta estándar, por ejemplo—, y
-          // leer ese 0 como "no hay stock" marcaba TODOS los pendientes como Agotado.
-          // Eso no es un motivo mal puesto: es inventar la novedad que compras y la
-          // API de integraciones leen como verdad, y borra por completo el caso
-          // Inventario Fantasma — que es justo el que hay que perseguir.
-          //
-          // Sin dato no se clasifica. El renglón queda sin motivo y lo resuelve una
-          // persona, como antes de que existiera esta automatización.
-          let sinDato = 0;
-          const porClasificar = [];
-          for (const item of pendientes) {
-            const s = stock[item.codigo_item];
-            if (!s || s.error) {
-              sinDato++;
-              continue;
-            }
-            porClasificar.push({ item, agotado: Number(s.disponible ?? 0) <= 0 });
-          }
-          // Sin stock → Agotado; hay stock pero no se recolectó → Fantasma.
-          await enParalelo(porClasificar, ({ item, agotado }) =>
-            agotado
-              ? ItemModel.updateCantidadDespachador(item.id, 0, true, "sin_stock", null, null, null, null, id)
-              : ItemModel.updateCantidadDespachador(item.id, 0, false, "inventario_inflado", null, null, null, null, id),
-          );
-          if (sinDato > 0) {
-            console.error(
-              `[despacho] llano ${id}: ${sinDato} faltante(s) SIN clasificar — la consulta ` +
-                `de stock a SIESA falló. Revisar permisos de la consulta estándar.`,
-            );
-          }
-        }
-
-        console.log(
-          `[despacho] llano ${id}: auto-clasificados ${pendientes.length} faltante(s) total(es) ` +
-            `y ${parciales.length} parcial(es)`,
-        );
-      }
-    } catch (err) {
-      console.error("[despacho] auto-marcado #4 falló (no bloquea):", err.message);
-    }
-
-    // Correo de cierre de recolección (cierre + faltantes + inflado): sale ACÁ, al
-    // TERMINAR DE CONTAR, no al cargar el camión. Antes esperaba a `Recolectado` y
-    // compras/inventarios se enteraban de los faltantes recién cuando el transporte
-    // llegaba —horas después—; moverlo acá los avisa apenas cierra la recolección.
-    //
-    // Va DESPUÉS de la auto-clasificación del flujo llano (arriba) para que los
-    // motivos automáticos ya estén puestos y el correo los muestre. Se relee el
-    // despacho para tomar esos motivos recién escritos.
-    //
-    // SIESA y el correo del manifiesto (PDF) NO se movieron: siguen colgando de
-    // `Recolectado` (subir camión), porque reflejan que la mercancía salió DE
-    // VERDAD en el camión. Best-effort: nunca revierte el cierre del conteo.
-    //
-    // Se REENVÍA si el despachador vuelve a recolección y re-finaliza: el correo
-    // lleva siempre el estado más reciente del conteo (decisión de negocio).
-    try {
-      const despacho = await DespachoModel.findById(id);
-      await notificarRecoleccionCerrada(despacho);
-    } catch (err) {
-      console.error("[despacho] notificación de cierre falló:", err.message);
-    }
-  }
+  if (estado === "Pendiente_carga") await efectosPostCierreRecoleccion(id, { alcance });
 
   if (estado === "Recolectado") {
     // El correo de cierre YA salió al finalizar la recolección (Pendiente_carga).
@@ -972,6 +987,8 @@ export const TANDA_RECOLECCION = 8;
  *   · escrito                     → va en `resultados`.
  *   · RENGLON_TOMADO              → lo cuenta otra persona: va en `conflictos`
  *                                   para que el front lo marque como ajeno.
+ *   · RENGLON_CERRADO             → (056) el renglón quedó «cerrado sin recolectar»: va en
+ *                                   `conflictos` con `codigo: "RENGLON_CERRADO"` (rechazo permanente).
  *   · ASIGNADO_A_OTRO             → (cola por usuario, 047) el renglón está asignado a otra
  *                                   persona o sigue en la cola: también va en `conflictos`
  *                                   y el resto del lote se procesa. Cada conflicto trae su
@@ -1068,7 +1085,11 @@ export async function registrarLoteRecoleccion(despachoId, items, despachadorId 
         return;
       }
       const err = s.reason;
-      if (err?.codigo === "RENGLON_TOMADO" || err?.codigo === "ASIGNADO_A_OTRO") {
+      if (
+        err?.codigo === "RENGLON_TOMADO" ||
+        err?.codigo === "ASIGNADO_A_OTRO" ||
+        err?.codigo === "RENGLON_CERRADO"
+      ) {
         conflictos.push({
           item_id: tanda[i].id,
           dueno: err.dueno,
@@ -1107,6 +1128,8 @@ export async function registrarLoteRecoleccion(despachoId, items, despachadorId 
 export function noSalioDeOrigen(item) {
   return (
     item.agotado === true ||
+    // 056: un renglón cerrado sin recolectar nunca viajó, aunque su cantidad siga en null.
+    estaCerradoSinRecolectar(item) ||
     (item.cantidad_despachador != null && Number(item.cantidad_despachador) === 0)
   );
 }
@@ -1557,3 +1580,14 @@ export async function generarPlanilla(despachoId, tipo) {
 Priorizacion.registrarCierreDePartes?.((parteId) =>
   cambiarEstado(parteId, "Pendiente_carga", null, null, { interno: true }),
 );
+
+// «Cerrar traslado» del despachador (056): la escritura la hace una RPC atómica y estos son los
+// efectos que un cierre normal tiene en `cambiarEstado` (canastillas, auto-clasificación, correos).
+Priorizacion.registrarEnganchesCierreTraslado?.({
+  validarParaFinalizar: (parteId) => ContenedoresService.validarParaFinalizar(parteId),
+  efectosPostCierre: (parteId) => efectosPostCierreRecoleccion(parteId, { alcance: null }),
+  avisarSinCompletar: async (parteId, cierre) => {
+    const despacho = await DespachoModel.findById(parteId);
+    if (despacho) await NotificacionesCierre.notificarTrasladoCerradoSinCompletar?.(despacho, cierre);
+  },
+});

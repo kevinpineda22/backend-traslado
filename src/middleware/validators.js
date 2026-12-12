@@ -226,6 +226,7 @@ const recolectarSchema = z.object({
         id: z.string().uuid(),
         cantidad: z.number().min(0, "cantidad no puede ser negativa"),
         agotado: z.boolean().optional(),
+        // «cerrado_sin_recolectar» (056) NO se acepta: lo escribe solo el sistema al cerrar el traslado.
         motivo: z
           .enum(["sin_stock", "surtido_parcial", "inventario_inflado", "corta_fecha_vencido", "en_custodia"])
           .nullable()
