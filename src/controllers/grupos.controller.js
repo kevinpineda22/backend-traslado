@@ -134,6 +134,56 @@ export async function continuarParte(req, res, next) {
 }
 
 /**
+ * GET /api/grupos/:id/partes/:parteId/cerrar-traslado
+ * Conteos para el diálogo de confirmación de «Cerrar traslado» (solo lectura):
+ * { parte_id, estado, inactivo, recolectados, marcados, activos_afectados, usuarios_activos, cierra }.
+ * `cierra` false = no se recolectó nada: la parte quedaría inactiva (reactivable por el admin).
+ */
+export async function previsualizarCierreTraslado(req, res, next) {
+  try {
+    const data = await PriorizacionService.previsualizarCierreTraslado(req.params.id, req.params.parteId);
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/grupos/:id/partes/:parteId/cerrar-traslado   body { usuario }
+ * «Cerrar traslado» (cualquier despachador): lo sin tocar queda «Cerrado sin recolectar»; con algo
+ * recolectado la parte pasa a Pendiente_carga, sin nada queda inactiva. Respuesta:
+ * { parte, estado, inactivo, recolectados, marcados, activos_afectados, usuarios_activos }.
+ * 409 PRIORIZACION_INACTIVA | GRUPO_CERRADO | PARTE_NO_CERRABLE | ESTADO_CAMBIADO | CONTENEDORES_ABIERTOS,
+ * 503 COLA_OCUPADA.
+ */
+export async function cerrarTraslado(req, res, next) {
+  try {
+    const data = await PriorizacionService.cerrarTraslado(req.params.id, req.params.parteId, {
+      usuario: req.body.usuario,
+    });
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/grupos/:id/partes/:parteId/reactivar   body { admin }
+ * Reactiva una parte congelada por «Cerrar traslado»: lo marcado vuelve a la cola.
+ * 409 NO_REACTIVABLE si tiene algo recolectado o no se cerró sin recolectar.
+ */
+export async function reactivarParteCerrada(req, res, next) {
+  try {
+    const data = await PriorizacionService.reactivarParteCerrada(req.params.id, req.params.parteId, {
+      admin: req.body.admin,
+    });
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * POST /api/grupos/:id/cerrar   body { admin }
  * "Cerrar grupo" (admin, explícito): suelta a todos, devuelve la cola al Borrador de la ruta,
  * borra las partes vacías y cierra el grupo. Repetible (idempotente).

@@ -385,6 +385,24 @@ export function registrarCierreDePartes(fn) {
 }
 
 /**
+ * Enganches de «Cerrar traslado» (056), por la MISMA razón que `registrarCierreDePartes`: el cierre
+ * necesita la validación de canastillas, la auto-clasificación y los correos de `despacho.service`,
+ * que ya importa este módulo. Los registra `despacho.service` al cargarse.
+ *
+ * @typedef {object} EnganchesCierreTraslado
+ * @property {(parteId: string) => Promise<unknown>} validarParaFinalizar - canastillas abiertas / totales
+ * @property {(parteId: string) => Promise<unknown>} efectosPostCierre - clasificación + correo de cierre
+ * @property {(parteId: string, cierre: object) => Promise<unknown>} avisarSinCompletar - correo del cierre sin completar
+ */
+/** @type {EnganchesCierreTraslado|null} */
+let enganchesCierreTraslado = null;
+
+/** @param {EnganchesCierreTraslado|null} hooks */
+export function registrarEnganchesCierreTraslado(hooks) {
+  enganchesCierreTraslado = hooks && typeof hooks === "object" ? hooks : null;
+}
+
+/**
  * Último fallo del cierre por parte (para mostrarlo "bloqueada: motivo" al admin).
  * RESPALDO en memoria del proceso (por instancia): la fuente es la tabla `traslados_cierre_fallos`
  * (049, `CierreFallos.model`), que sobrevive a reinicios y ven todas las instancias. El Map se
@@ -846,7 +864,7 @@ export async function alcanceDeClasificacion(despacho, { memo } = {}) {
    ============================================================================= */
 
 /** Error de negocio con código estable para que el front distinga el motivo. */
-function errorNegocio(status, mensaje, codigo) {
+export function errorNegocio(status, mensaje, codigo) {
   const e = createError(status, mensaje);
   e.codigo = codigo;
   return e;
@@ -858,7 +876,7 @@ const ESTADOS_VIVOS = new Set(["Creado", "En_recoleccion"]);
 const normalizar = (s) => String(s ?? "").trim().toLowerCase();
 
 /** El grupo y el contexto de priorización, o el error que corresponda (404 / 409 inactiva). */
-async function grupoConContexto(grupoId) {
+export async function grupoConContexto(grupoId) {
   const grupo = await GrupoModel.findById(grupoId);
   if (!grupo) throw createError(404, "Grupo no encontrado");
   const ctx = await contextoPriorizacion(grupo.destino, { estricto: true });
@@ -1277,6 +1295,132 @@ async function liberarActivos(grupoId, adminId) {
     if (r) liberados.push(r);
   }
   return liberados;
+}
+
+/* =============================================================================
+   «Cerrar traslado» del despachador (056)
+
+   Cualquier despachador de una parte AGRUPADA de Llano (flujo con priorización y bandera encendida)
+   puede cerrarla aunque queden renglones que nadie va a recolectar. Lo sin tocar queda con el motivo
+   `cerrado_sin_recolectar` (no es un faltante). La escritura es atómica en la base (Cola.model); acá
+   van las guardas, la validación de canastillas, los efectos del cierre normal y el correo.
+   ============================================================================= */
+
+const MENSAJE_PARTE_NO_CERRABLE =
+  "La parte ya no se puede cerrar: está inactiva o ya no está en recolección. Actualizá la pantalla.";
+
+/** Grupo + contexto + la parte, verificando que sea de ese grupo. 404 PARTE_NO_EXISTE si no lo es. */
+async function parteDelGrupo(grupoId, parteId) {
+  const { grupo, ctx } = await grupoConContexto(grupoId);
+  const partes = await GrupoModel.partesDe([grupoId]);
+  const parte = partes.find((d) => d.id === parteId);
+  if (!parte) throw errorNegocio(404, "La parte no pertenece a este grupo.", "PARTE_NO_EXISTE");
+  return { grupo, ctx, parte };
+}
+
+/**
+ * Conteos para el diálogo de confirmación de «Cerrar traslado». Solo lectura.
+ * 404 GRUPO / PARTE_NO_EXISTE, 409 PRIORIZACION_INACTIVA (bandera apagada, Machado), GRUPO_CERRADO,
+ * PARTE_NO_CERRABLE (inactiva o fuera de Creado / En_recoleccion).
+ *
+ * @returns {Promise<{parte_id: string, estado: string, inactivo: boolean, recolectados: number,
+ *   marcados: number, activos_afectados: number, usuarios_activos: string[], cierra: boolean}>}
+ *   `cierra`: true = la parte pasa a Pendiente_carga; false = no se recolectó nada y queda inactiva
+ */
+export async function previsualizarCierreTraslado(grupoId, parteId) {
+  const { grupo, parte } = await parteDelGrupo(grupoId, parteId);
+  if (grupo.estado !== "abierto") throw errorNegocio(409, "El grupo ya está cerrado.", "GRUPO_CERRADO");
+  if (!ESTADOS_VIVOS.has(parte.estado) || parte.inactivo === true) {
+    throw errorNegocio(409, MENSAJE_PARTE_NO_CERRABLE, "PARTE_NO_CERRABLE");
+  }
+  return ColaModel.conteoCerrarTraslado({ grupoId, parteId });
+}
+
+/**
+ * «Cerrar traslado»: marca lo sin tocar como «Cerrado sin recolectar» y cierra la parte.
+ *
+ *   1. Guardas (grupo Llano con priorización, parte del grupo, viva) y usuario obligatorio.
+ *   2. Si la parte va a cerrar con algo recolectado: canastillas (`validarParaFinalizar`), igual que
+ *      `cambiarEstado` → Pendiente_carga. Si falla, NO se escribe nada.
+ *   3. RPC atómica (056). Con algo recolectado la parte queda en Pendiente_carga; sin nada recolectado
+ *      queda inactiva (reactivable por el admin desde el Monitor) y no va a SIESA.
+ *   4. Parte cerrada: los MISMOS efectos de un cierre normal (auto-clasificación de parciales,
+ *      correo de cierre, limpiar fallo). Se clasifica SIN alcance de cola (`alcance: null`): lo sin
+ *      tocar ya está marcado y lo contado a medias de una sesión activa ya no puede continuar
+ *      porque la parte se cerró. Un renglón con motivo (incluido el recién marcado) no se reclasifica.
+ *   5. `resolverGrupo` y el correo «cerrado sin completar» son best-effort: nunca tumban la respuesta
+ *      (el cierre ya está escrito).
+ *
+ * @returns {Promise<{parte: string, estado: string, inactivo: boolean, recolectados: number,
+ *   marcados: number, activos_afectados: number, usuarios_activos: string[]}>}
+ */
+export async function cerrarTraslado(grupoId, parteId, { usuario } = {}) {
+  const nombre = nombreDe(usuario);
+  const { grupo, parte } = await parteDelGrupo(grupoId, parteId);
+  if (grupo.estado !== "abierto") throw errorNegocio(409, "El grupo ya está cerrado.", "GRUPO_CERRADO");
+  if (!ESTADOS_VIVOS.has(parte.estado) || parte.inactivo === true) {
+    throw errorNegocio(409, MENSAJE_PARTE_NO_CERRABLE, "PARTE_NO_CERRABLE");
+  }
+  const enganches = enganchesCierreTraslado;
+  if (!enganches) {
+    throw errorNegocio(503, "El cierre de partes no está disponible.", "CIERRE_NO_DISPONIBLE");
+  }
+
+  // 2. Solo si va a Pendiente_carga: una parte sin nada recolectado no pasa por canastillas.
+  const previo = await ColaModel.conteoCerrarTraslado({ grupoId, parteId });
+  if (previo.cierra) await enganches.validarParaFinalizar(parteId);
+
+  // 3. Escritura atómica bajo el lock del grupo.
+  const r = await ColaModel.cerrarTraslado({ grupoId, parteId, usuario: nombre });
+  const cerrada = r.estado === "Pendiente_carga";
+
+  // 4. Efectos del cierre normal. Nunca lanzan hacia el usuario: el estado ya se escribió.
+  if (cerrada) {
+    try {
+      await enganches.efectosPostCierre(parteId);
+    } catch (err) {
+      console.error(`[cola] cerrar traslado: los efectos del cierre de la parte ${parteId} fallaron: ${err?.message}`);
+    }
+    await limpiarFallo(parteId);
+  }
+
+  // 5. Resolución del grupo y aviso, best-effort.
+  try {
+    await resolverGrupo(grupoId);
+  } catch (err) {
+    console.error(`[cola] cerrar traslado: no se pudo evaluar la resolución del grupo ${grupoId}: ${err?.message}`);
+  }
+  try {
+    await enganches.avisarSinCompletar(parteId, {
+      usuario: nombre,
+      cerradoAt: r.despacho?.cerrado_sin_recolectar_at ?? null,
+      inactivo: r.inactivo === true,
+    });
+  } catch (err) {
+    console.error(`[cola] cerrar traslado: el correo de la parte ${parteId} falló: ${err?.message}`);
+  }
+
+  return {
+    parte: parteId,
+    estado: r.estado,
+    inactivo: r.inactivo === true,
+    recolectados: Number(r.recolectados) || 0,
+    marcados: Number(r.marcados) || 0,
+    activos_afectados: Number(r.activos_afectados) || 0,
+    usuarios_activos: Array.isArray(r.usuarios_activos) ? r.usuarios_activos : [],
+  };
+}
+
+/**
+ * Admin: reactiva una parte congelada por «Cerrar traslado» (sin nada recolectado): lo marcado
+ * vuelve a la cola. 409 NO_REACTIVABLE si tiene algo recolectado o no se cerró así.
+ *
+ * @returns {Promise<{parte_id: string, estado: string, inactivo: boolean, devueltos_a_cola: number, despacho: object}>}
+ */
+export async function reactivarParteCerrada(grupoId, parteId, { admin } = {}) {
+  const adminId = nombreAdmin(admin);
+  await parteDelGrupo(grupoId, parteId);
+  return ColaModel.reactivarParteCerrada({ grupoId, parteId, admin: adminId });
 }
 
 /**

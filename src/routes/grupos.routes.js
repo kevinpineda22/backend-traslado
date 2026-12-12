@@ -35,4 +35,27 @@ router.post(
 );
 router.post("/:id/cerrar", validators.idParam, validators.colaAdmin, GruposController.cerrarGrupo);
 
+// «Cerrar traslado» del despachador (056): cualquier despachador de una parte de Llano agrupada.
+router.get(
+  "/:id/partes/:parteId/cerrar-traslado",
+  validators.idParam,
+  validators.parteParam,
+  GruposController.previsualizarCierreTraslado,
+);
+router.post(
+  "/:id/partes/:parteId/cerrar-traslado",
+  validators.idParam,
+  validators.parteParam,
+  validators.colaUsuario,
+  GruposController.cerrarTraslado,
+);
+// Reactivar una parte congelada por «Cerrar traslado» (solo admin; también desde el Monitor).
+router.post(
+  "/:id/partes/:parteId/reactivar",
+  validators.idParam,
+  validators.parteParam,
+  validators.colaAdmin,
+  GruposController.reactivarParteCerrada,
+);
+
 export default router;

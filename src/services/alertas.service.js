@@ -1,4 +1,5 @@
 import * as DespachoModel from "../models/Despacho.model.js";
+import * as ColaModel from "../models/Cola.model.js";
 import { obtenerAlertas } from "../models/Config.model.js";
 import { tomarLock, liberarLock } from "./lock.service.js";
 import { emailConfigurado } from "./email.service.js";
@@ -263,8 +264,36 @@ export async function listarInactivos() {
   return DespachoModel.findAllWithResumen({ inactivo: true });
 }
 
-/** Reactiva un traslado inactivo: vuelve a los paneles con el reloj en cero. */
-export async function reactivar(id) {
+/** Estados en los que una parte congelada por «Cerrar traslado» (056, sin nada recolectado) sigue viva. */
+const ESTADOS_PARTE_CONGELABLE = new Set(["Creado", "En_recoleccion"]);
+
+/**
+ * Reactiva un traslado inactivo: vuelve a los paneles con el reloj en cero.
+ *
+ * Una parte congelada por «Cerrar traslado» (056: inactiva, con `cerrado_sin_recolectar_at`) NO se
+ * reactiva solo limpiando `inactivo`: sus renglones siguen «Cerrado sin recolectar» y quedarían
+ * muertos. Para esas se delega en la reactivación atómica, que devuelve esos renglones a la cola
+ * (409 NO_REACTIVABLE si tiene algo recolectado). Cualquier otro traslado: como siempre.
+ *
+ * @param {string} id
+ * @param {{admin?: string}} [opts] - quién reactiva (queda en la base); por defecto «monitor»
+ */
+export async function reactivar(id, { admin } = {}) {
+  const marca = await DespachoModel.findMarcaCierreSinRecolectar?.(id);
+  if (
+    marca?.inactivo &&
+    marca.cerrado_sin_recolectar_at &&
+    marca.grupo_id &&
+    ESTADOS_PARTE_CONGELABLE.has(marca.estado)
+  ) {
+    const r = await ColaModel.reactivarParteCerrada({
+      grupoId: marca.grupo_id,
+      parteId: id,
+      admin: String(admin ?? "").trim() || "monitor",
+    });
+    // Misma forma que `setActivo` (la fila del traslado) + cuántos renglones volvieron a la cola.
+    return { ...(r.despacho ?? {}), devueltos_a_cola: r.devueltos_a_cola };
+  }
   return DespachoModel.setActivo(id, true);
 }
 

@@ -87,17 +87,18 @@ export async function listarInactivos(_req, res, next) {
 
 /**
  * PATCH /api/alertas/:id/activo
- * Body: { activo: boolean, motivo?: string }
- * Reactiva (vuelve a los paneles con el reloj en cero) o inactiva a mano.
+ * Body: { activo: boolean, motivo?: string, admin?: string }
+ * Reactiva (vuelve a los paneles con el reloj en cero) o inactiva a mano. `admin` (opcional) queda
+ * como quien reactivó una parte congelada por «Cerrar traslado».
  */
 export async function cambiarActividad(req, res, next) {
   try {
-    const { activo, motivo } = req.body || {};
+    const { activo, motivo, admin } = req.body || {};
     if (typeof activo !== "boolean") {
       return res.status(400).json({ ok: false, error: "Se esperaba { activo: boolean }" });
     }
     const data = activo
-      ? await AlertasService.reactivar(req.params.id)
+      ? await AlertasService.reactivar(req.params.id, { admin })
       : await AlertasService.inactivar(req.params.id, motivo);
     res.json({ ok: true, data });
   } catch (error) {
