@@ -23,6 +23,7 @@ const LOTE_IN = 50;
 /** Excepción de la función PG → [HTTP, mensaje, código estable para el front]. */
 export const ERRORES_COLA = {
   TRASLADOS_GRUPO_REQUERIDO: [400, "Falta el grupo.", "GRUPO_REQUERIDO"],
+  TRASLADOS_PARTE_REQUERIDA: [400, "Falta la parte.", "PARTE_REQUERIDA"],
   TRASLADOS_USUARIO_VACIO: [400, "Falta identificar al usuario.", "USUARIO_VACIO"],
   TRASLADOS_GRUPO_NO_EXISTE: [404, "El grupo no existe.", "GRUPO_NO_EXISTE"],
   TRASLADOS_GRUPO_CERRADO: [409, "El grupo ya está cerrado.", "GRUPO_CERRADO"],
@@ -75,18 +76,19 @@ export const ERRORES_COLA = {
     "La parte no se puede reactivar: tiene productos recolectados o no se cerró sin recolectar.",
     "NO_REACTIVABLE",
   ],
-  // 058 (Crear parte con lo no recolectado): sin renglones elegibles (también un segundo clic) o el
-  // grupo cerrado no se puede reabrir porque ya hay otro grupo abierto en la misma ruta.
+  // 059 (Reprogramar parte): sin renglones elegibles (también un segundo clic), la parte no tiene grupo,
+  // o la reapertura del grupo origen chocó con otro grupo que se abrió en la misma ruta (carrera).
   TRASLADOS_NADA_QUE_REPROGRAMAR: [
     409,
-    "No hay productos sin recolectar pendientes de reprogramar en este grupo.",
+    "No hay productos sin recolectar pendientes de reprogramar en esta parte.",
     "NADA_QUE_REPROGRAMAR",
   ],
   TRASLADOS_GRUPO_REABRIR_CONFLICTO: [
     409,
-    "No se puede reabrir el grupo: ya hay otro grupo abierto para esta ruta. Cerralo antes de reprogramar.",
+    "No se pudo reabrir el grupo: se abrió otro grupo en esta ruta mientras tanto. Reintentá.",
     "GRUPO_REABRIR_CONFLICTO",
   ],
+  TRASLADOS_PARTE_SIN_GRUPO: [409, "La parte no pertenece a un grupo de publicación.", "PARTE_SIN_GRUPO"],
 };
 
 // 55P03 = lock_not_available: una función con `lock_timeout` esperó de más el lock del grupo
@@ -307,38 +309,41 @@ export function reactivarParteCerrada({ grupoId, parteId, admin }) {
 }
 
 /**
- * Vista previa de «Crear parte con lo no recolectado» (058), solo lectura: renglones elegibles,
- * conteo por parte origen y una muestra. Sin la 058: 503 COLA_NO_DISPONIBLE (falla cerrado).
- * Errores: 404 GRUPO_NO_EXISTE.
- * @returns {Promise<{grupo_id: string, grupo_estado: string, renglones_origen: number, renglones: number,
- *   partes_origen: object[], muestra: object[], reabre_grupo: boolean, bloqueado_por_grupo_abierto: boolean}>}
+ * Vista previa de «Reprogramar parte» (059), solo lectura: renglones elegibles de UNA parte, muestra
+ * (cada renglón con `ya_en_destino`) y datos del grupo destino. Sin la 059: 503 COLA_NO_DISPONIBLE
+ * (falla cerrado). Errores: 404 PARTE_NO_EXISTE, 409 PARTE_SIN_GRUPO.
+ * @returns {Promise<{parte_id: string, parte_origen_id: string, parte_num_bd: number|null, parte_estado: string,
+ *   grupo_origen_id: string,
+ *   grupo_destino_id: string, mismo_grupo: boolean, reabre_grupo: boolean, renglones_origen: number,
+ *   renglones: number, duplicados_en_destino: number, muestra: object[]}>}
  */
-export function conteoReprogramarNoRecolectado({ grupoId }) {
+export function conteoReprogramarParte({ parteId }) {
   return llamarRpc(
-    "traslados_reprogramar_no_recolectado_conteo",
-    { p_grupo: grupoId },
+    "traslados_reprogramar_parte_conteo",
+    { p_parte: parteId },
     {
-      migracion: "058",
-      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.grupo_id),
+      migracion: "059",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.parte_id),
     },
   );
 }
 
 /**
- * «Crear parte con lo no recolectado» (058): copia a UNA parte nueva del grupo los renglones
- * 'cerrado_sin_recolectar' aún no reprogramados (reabre el grupo si estaba cerrado). Atómico, bajo el
- * lock del grupo. Sin la 058: 503 COLA_NO_DISPONIBLE (falla cerrado, no hay camino de respaldo).
- * Errores: 400 USUARIO_VACIO, 404 GRUPO_NO_EXISTE, 409 NADA_QUE_REPROGRAMAR, GRUPO_REABRIR_CONFLICTO,
- * ESTADO_CAMBIADO, 503 COLA_OCUPADA.
- * @returns {Promise<{despacho_id: string, parte_num: number, renglones: number, renglones_origen: number,
- *   partes_origen: object[], grupo_reabierto: boolean}>}
+ * «Reprogramar parte» (059): copia a UNA parte nueva los renglones 'cerrado_sin_recolectar' aún no
+ * reprogramados de la parte dada. La parte nueva entra al grupo abierto de la ruta (o reabre el grupo
+ * origen si no hay). Atómico, bajo el lock de los grupos. Sin la 059: 503 COLA_NO_DISPONIBLE.
+ * Errores: 400 USUARIO_VACIO | PARTE_REQUERIDA, 404 PARTE_NO_EXISTE, 409 PARTE_SIN_GRUPO, NADA_QUE_REPROGRAMAR,
+ * GRUPO_REABRIR_CONFLICTO, ESTADO_CAMBIADO, 503 COLA_OCUPADA.
+ * @returns {Promise<{despacho_id: string, parte_num_bd: number, grupo_destino_id: string, grupo_origen_id: string,
+ *   mismo_grupo: boolean, grupo_reabierto: boolean, parte_origen_id: string, parte_origen_num_bd: number|null,
+ *   renglones: number, renglones_origen: number}>}
  */
-export function reprogramarNoRecolectado({ grupoId, admin }) {
+export function reprogramarParte({ parteId, admin }) {
   return llamarRpc(
-    "traslados_reprogramar_no_recolectado",
-    { p_grupo: grupoId, p_admin: admin },
+    "traslados_reprogramar_parte",
+    { p_parte: parteId, p_admin: admin },
     {
-      migracion: "058",
+      migracion: "059",
       validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),
     },
   );

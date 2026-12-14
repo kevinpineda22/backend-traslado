@@ -1424,50 +1424,79 @@ export async function reactivarParteCerrada(grupoId, parteId, { admin } = {}) {
 }
 
 /* =============================================================================
-   «Crear parte con lo no recolectado» (058, solo admin, por GRUPO)
+   «Reprogramar parte» (059, solo admin, por PARTE)
 
-   Copia (nunca mueve) a UNA parte nueva del grupo los renglones con motivo `cerrado_sin_recolectar`
-   de las partes que ya salieron de la recolección y que no se reprogramaron antes. Los originales
-   quedan intactos (historia, recepción, SIESA) y reciben una marca para no copiarse dos veces. Si el
-   grupo está cerrado se reabre dentro de la misma transacción. La regla de elegibilidad y la escritura
-   viven en la base (sql/058); acá van las guardas (grupo de Llano con priorización, admin).
+   Copia (nunca mueve) a UNA parte nueva los renglones con motivo `cerrado_sin_recolectar` de la parte
+   dada (que ya salió de la recolección y no está inactiva) aún no reprogramados. La parte nueva entra
+   al grupo ABIERTO de la ruta (el del origen si está abierto; si no, el otro abierto; si no hay, se
+   reabre el del origen). Los originales quedan intactos y reciben una marca para no copiarse dos
+   veces. La regla de elegibilidad y la escritura viven en la base (sql/059); acá van las guardas
+   (grupo de Llano con priorización, parte del grupo, admin).
    ============================================================================= */
 
 /**
- * Vista previa de «Crear parte con lo no recolectado». Solo lectura.
- * 404 GRUPO / GRUPO_NO_EXISTE, 409 PRIORIZACION_INACTIVA (no es Llano o la bandera está apagada),
- * 503 COLA_NO_DISPONIBLE (falta aplicar la 058).
- *
- * @returns {Promise<{grupo_id: string, grupo_estado: string, renglones_origen: number, renglones: number,
- *   partes_origen: {parte_id: string, parte_num: number|null, estado: string, renglones: number}[],
- *   muestra: object[], reabre_grupo: boolean, bloqueado_por_grupo_abierto: boolean}>}
- *   `renglones`: los que tendría la parte nueva (tras fusionar iguales); `renglones_origen`: los que se marcarían
+ * Guarda barata de pertenencia: el grupo de Llano con priorización y UNA fila de la parte (id, grupo_id),
+ * sin cargar los renglones de todas las partes como `parteDelGrupo`. 404 PARTE_NO_EXISTE si no es del grupo.
  */
-export async function previsualizarReprogramarNoRecolectado(grupoId) {
+async function parteEnGrupo(grupoId, parteId) {
   await grupoConContexto(grupoId);
-  return ColaModel.conteoReprogramarNoRecolectado({ grupoId });
+  const parte = await DespachoModel.findParteDeGrupo(parteId);
+  if (!parte || parte.grupo_id !== grupoId) {
+    throw errorNegocio(404, "La parte no pertenece a este grupo.", "PARTE_NO_EXISTE");
+  }
+  return parte;
 }
 
 /**
- * Admin: crea UNA parte nueva en el grupo con una copia de lo «cerrado sin recolectar» pendiente.
- * Idempotente: sin elegibles (p. ej. un segundo clic) responde 409 NADA_QUE_REPROGRAMAR sin escribir.
- * 400 ADMIN_REQUERIDO, 409 PRIORIZACION_INACTIVA | NADA_QUE_REPROGRAMAR | GRUPO_REABRIR_CONFLICTO |
- * ESTADO_CAMBIADO, 503 COLA_OCUPADA | COLA_NO_DISPONIBLE (falta aplicar la 058).
+ * Vista previa de «Reprogramar parte». Solo lectura. El grupo puede estar cerrado (caso normal).
+ * 404 GRUPO / PARTE_NO_EXISTE, 409 PRIORIZACION_INACTIVA (no es Llano o bandera apagada),
+ * 503 COLA_NO_DISPONIBLE (falta aplicar la 059).
  *
- * @returns {Promise<{despacho_id: string, parte_num: number, renglones: number, renglones_origen: number,
- *   partes_origen: object[], grupo_reabierto: boolean}>}
+ * @returns {Promise<{parte_id: string, parte_origen_id: string, parte_num_bd: number|null, parte_estado: string,
+ *   grupo_origen_id: string, grupo_destino_id: string, mismo_grupo: boolean, reabre_grupo: boolean, renglones_origen: number,
+ *   renglones: number, duplicados_en_destino: number,
+ *   muestra: {codigo_item: string, descripcion: string, unidad_medida: string, cantidad_admin: number,
+ *     ya_en_destino: boolean}[]}>}
+ *   `renglones`: los que tendría la parte nueva (tras fusionar iguales); `ya_en_destino`: el producto ya
+ *   está en una parte viva del grupo destino (posible duplicado)
  */
-export async function reprogramarNoRecolectado(grupoId, { admin } = {}) {
-  await grupoConContexto(grupoId);
+export async function previsualizarReprogramarParte(grupoId, parteId) {
+  await parteEnGrupo(grupoId, parteId);
+  return ColaModel.conteoReprogramarParte({ parteId });
+}
+
+/**
+ * Admin: crea UNA parte nueva con una copia de lo «cerrado sin recolectar» pendiente de la parte.
+ * Idempotente: sin elegibles (p. ej. un segundo clic) responde 409 NADA_QUE_REPROGRAMAR sin escribir.
+ * 400 ADMIN_REQUERIDO, 404 PARTE_NO_EXISTE, 409 PRIORIZACION_INACTIVA | NADA_QUE_REPROGRAMAR |
+ * GRUPO_REABRIR_CONFLICTO | ESTADO_CAMBIADO, 503 COLA_OCUPADA | COLA_NO_DISPONIBLE (falta la 059).
+ *
+ * Si después se corre «Cerrar grupo» sobre el grupo destino, lo SIN TOCAR de la parte nueva vuelve al
+ * Borrador (próxima publicación) y los renglones ORIGEN siguen marcados: es intencional, evita duplicar
+ * el producto con el Borrador.
+ *
+ * Se identifica por ids. `parte_num_bd` / `parte_origen_num_bd` son el parte_num CRUDO de la base, NO la
+ * etiqueta «Parte N» del Monitor.
+ *
+ * @returns {Promise<{despacho_id: string, parte_num_bd: number|null, grupo_destino_id: string,
+ *   grupo_origen_id: string, mismo_grupo: boolean, grupo_reabierto: boolean, parte_origen_id: string,
+ *   parte_origen_num_bd: number|null, renglones: number, renglones_origen: number}>}
+ */
+export async function reprogramarParte(grupoId, parteId, { admin } = {}) {
+  await parteEnGrupo(grupoId, parteId);
   const adminId = nombreAdmin(admin);
-  const r = await ColaModel.reprogramarNoRecolectado({ grupoId, admin: adminId });
+  const r = await ColaModel.reprogramarParte({ parteId, admin: adminId });
   return {
     despacho_id: r.despacho_id,
-    parte_num: Number(r.parte_num) || null,
+    parte_num_bd: Number(r.parte_num_bd) || null,
+    grupo_destino_id: r.grupo_destino_id,
+    grupo_origen_id: r.grupo_origen_id,
+    mismo_grupo: r.mismo_grupo === true,
+    grupo_reabierto: r.grupo_reabierto === true,
+    parte_origen_id: r.parte_origen_id,
+    parte_origen_num_bd: Number(r.parte_origen_num_bd) || null,
     renglones: Number(r.renglones) || 0,
     renglones_origen: Number(r.renglones_origen) || 0,
-    partes_origen: Array.isArray(r.partes_origen) ? r.partes_origen : [],
-    grupo_reabierto: r.grupo_reabierto === true,
   };
 }
 

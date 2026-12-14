@@ -4,15 +4,15 @@ import { readFileSync } from "node:fs";
 import { sinComentariosSql } from "./helpers/sqlSinComentarios.js";
 
 /* =============================================================================
-   Contrato ESTATICO de sql/058_reprogramar_no_recolectado.sql («Crear parte con lo no recolectado»).
+   Contrato ESTATICO de sql/058_reprogramar_no_recolectado.sql (version por grupo; la 059 la reemplaza por la de parte,
+   pero el archivo aplicado en produccion sigue siendo historia verificable).
    No ejecuta SQL: ata por texto lo que se rompe en silencio (lock primero, elegibilidad compartida,
-   copia y no movimiento, marca sin FK, permisos). El comportamiento real va en
-   sql/tests/058_reprogramar_no_recolectado_checks.sql.
+   copia y no movimiento, marca sin FK, permisos). Su archivo de checks manuales se retiro: la 059
+   elimina estas funciones.
    ============================================================================= */
 
 const leer = (ruta) => readFileSync(new URL(ruta, import.meta.url), "utf8");
 const completo = leer("../sql/058_reprogramar_no_recolectado.sql");
-const checks = leer("../sql/tests/058_reprogramar_no_recolectado_checks.sql");
 const sql = sinComentariosSql(completo);
 const norm = (t) => t.replace(/\s+/g, " ").trim();
 
@@ -207,11 +207,4 @@ test("la verificacion va DESPUES del COMMIT y el encabezado documenta aplicacion
   assert.match(completo, /ROLLBACK \(manual/);
   assert.match(completo, /REGLA DE ELEGIBILIDAD/);
   assert.match(completo, /046.*047.*056/s);
-});
-
-test("el SQL de pruebas manuales no ejecuta DDL ni locks y siempre termina en ROLLBACK", () => {
-  const limpio = sinComentariosSql(checks);
-  assert.doesNotMatch(limpio, /\b(ALTER|TRUNCATE|DROP|LOCK TABLE|CREATE INDEX)\b/i);
-  assert.match(limpio, /ROLLBACK;\s*$/);
-  assert.match(limpio, /RAISE EXCEPTION '058_reprogramar_no_recolectado_checks RESULTADO: TODOS OK/);
 });

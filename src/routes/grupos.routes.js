@@ -58,17 +58,19 @@ router.post(
   GruposController.reactivarParteCerrada,
 );
 
-// «Crear parte con lo no recolectado» (058): copia lo cerrado sin recolectar a una parte nueva (solo admin).
+// «Reprogramar parte» (059): copia lo cerrado sin recolectar de UNA parte a una parte nueva (solo admin).
 router.get(
-  "/:id/reprogramar-no-recolectado",
+  "/:id/partes/:parteId/reprogramar",
   validators.idParam,
-  GruposController.previsualizarReprogramarNoRecolectado,
+  validators.parteParam,
+  GruposController.previsualizarReprogramarParte,
 );
 router.post(
-  "/:id/reprogramar-no-recolectado",
+  "/:id/partes/:parteId/reprogramar",
   validators.idParam,
+  validators.parteParam,
   validators.colaAdmin,
-  GruposController.reprogramarNoRecolectado,
+  GruposController.reprogramarParte,
 );
 
 export default router;
