@@ -1,7 +1,7 @@
 import { supabase } from "../config/supabase.js";
 import * as DespachoModel from "../models/Despacho.model.js";
 import { extrasSinOrigen } from "../models/PortafolioExtra.model.js";
-import { FLUJOS } from "../config/flujos.js";
+import { FLUJOS, centroOperacionDeSede } from "../config/flujos.js";
 import { tomarLock, liberarLock } from "./lock.service.js";
 import {
   importarSalida,
@@ -85,6 +85,8 @@ const lockDe = (despachoId) => `siesa:requisicion:${despachoId}`;
  */
 function sinRespuesta(err) {
   if (err instanceof ConfigSiesaError) return false; // nunca se mandó nada
+  // Ajuste de la ENTRADA cuyo resultado se desconoce: puede haber creado inventario.
+  if (err?.ajusteIncierto === true) return true;
   // Con status HTTP hubo respuesta: SIESA contestó, aunque sea un rechazo.
   if (err?.httpStatus != null) return false;
   const codigo = String(err?.code || "").toUpperCase();
@@ -283,6 +285,16 @@ async function marcar(despachoId, patch) {
 }
 
 /**
+ * Como `marcar`, pero LANZA si la BD no confirma la escritura. Para los pasos donde
+ * seguir sin haber persistido (ej. la marca previa a un POST que crea inventario)
+ * es peor que abortar.
+ */
+async function marcarVerificado(despachoId, patch) {
+  const { error } = await supabase.from(TABLE).update(patch).eq("id", despachoId);
+  if (error) throw new Error(`no se pudo marcar ${despachoId}: ${error.message}`);
+}
+
+/**
  * Historial de intentos, APPEND-ONLY. Antes `siesa_error` guardaba solo el último
  * intento y el anterior se perdía. Para certificar que a SIESA se sube UNA sola vez
  * hay que poder ver CADA intento, no el último: qué pasó, cuándo, en qué fase, si
@@ -300,6 +312,17 @@ function anexarIntento(despacho, entrada) {
 /** ¿Se hizo un ajuste de inventario para este despacho? (para el log del intento) */
 const ajusteDelIntento = (despacho) =>
   despacho.siesa_ajuste_estado === "hecho" ? "hecho" : null;
+
+/** Estado del ajuste de la ENTRADA para el log del intento ({} si nunca hizo falta). */
+const ajusteEntradaLog = (despacho) =>
+  despacho.siesa_entrada_ajuste_estado
+    ? {
+        ajuste_entrada: {
+          estado: despacho.siesa_entrada_ajuste_estado,
+          docto: despacho.siesa_entrada_ajuste_docto ?? null,
+        },
+      }
+    : {};
 
 /**
  * Ítems que el sistema excluyó SOLO de SIESA durante el intento en curso, por
@@ -544,7 +567,8 @@ async function faltantesExtraSinOrigen(despacho, faltantes, err) {
  *
  * POR QUÉ SOLO ENVUELVE LA SALIDA — el faltante de stock (registro 470) lo
  * dispara la validación de la BODEGA ORIGEN, que solo ocurre en la salida. La
- * entrada valida contra el docto de tránsito, no contra stock: nunca tira 470.
+ * entrada se valida contra el docto de tránsito y contra la BODEGA DESTINO (ver
+ * `enviarEntradaConAjuste`, que cubre el 470 de la entrada con su propio estado).
  *
  * Idempotencia del ajuste (defensa contra inventario fantasma duplicado):
  *   - El ajuste es un write al ERP. Solo se hace si `siesa_ajuste_estado` NO es
@@ -726,6 +750,214 @@ async function enviarSalidaConAjuste(despacho, estado = { rondas: 0, trasAjuste:
     // Reintento único: si vuelve a fallar, cae al catch de enviarRequisicion (salvo
     // que el nuevo rechazo sea de un ÍTEM, que se maneja arriba).
     return await enviarSalidaConAjuste(despacho, { ...estado, trasAjuste: true });
+  }
+}
+
+const normCodigo = (v) => String(v ?? "").trim().replace(/^0+/, "") || "0";
+
+/**
+ * Valida que TODOS los faltantes de un rechazo de la ENTRADA sean ajustables:
+ * pertenecen a la bodega DESTINO que viajó en el plano de la entrada y a ítems que
+ * ese mismo plano llevaba. Sin plano (o con cualquier discrepancia) devuelve
+ * `{ ok:false }`: ante la duda no se fabrica inventario.
+ *
+ * @returns {{ok:true, bodega:string} | {ok:false, motivo:string}}
+ */
+export function validarFaltantesEntrada(despacho, faltantes, payload) {
+  const movs = Array.isArray(payload?.Movimientos) ? payload.Movimientos : [];
+  if (!movs.length) return { ok: false, motivo: "el rechazo no trae el plano de la entrada" };
+
+  const destino = String(despacho.destino ?? "").trim();
+  const bodegas = new Set(movs.map((m) => String(m?.BODEGA_MOVIMIENTO ?? "").trim()));
+  if (!destino || bodegas.size !== 1 || !bodegas.has(destino)) {
+    return { ok: false, motivo: "la bodega del plano de la entrada no coincide con el destino del despacho" };
+  }
+
+  const itemsEnviados = new Set(movs.map((m) => normCodigo(m?.ITEM)));
+  const fuera = faltantes.filter(
+    (f) => String(f.bodega ?? "").trim() !== destino || !itemsEnviados.has(normCodigo(f.item)),
+  );
+  if (fuera.length) {
+    return {
+      ok: false,
+      motivo:
+        `faltante(s) fuera de la bodega destino ${destino} o de los ítems de la entrada: ` +
+        fuera.map((f) => `${f.item}@${f.bodega || "?"}`).join(", "),
+    };
+  }
+  return { ok: true, bodega: destino };
+}
+
+/**
+ * Importa la ENTRADA en tránsito y, si SIESA la rechaza por FALTANTE DE STOCK en la
+ * BODEGA DESTINO (registro 470: el destino tiene saldo negativo del ítem y la
+ * entrada no alcanza a dejarlo en cero) y el ajuste automático está habilitado,
+ * inserta las unidades faltantes en el DESTINO con un ajuste de entrada y reintenta
+ * la entrada UNA vez.
+ *
+ * Caso real: despacho bf51e140 — salida aceptada y la entrada rechazada 5 veces con
+ * "Item:0004460 Bodega:00401 ... Faltante Inv.: -2".
+ *
+ * Reglas (fallar cerrado — ante la duda se sube el error original):
+ *   - Solo se ajusta si TODOS los faltantes son de la bodega destino y de ítems que
+ *     la entrada llevaba (`validarFaltantesEntrada`).
+ *   - Estado PROPIO (`siesa_entrada_ajuste_*`, sql/057), separado del de la salida: un
+ *     despacho puede necesitar un ajuste en cada cara. Si la fila no trae la columna
+ *     (migración sin aplicar) no se ajusta: no habría cómo garantizar idempotencia.
+ *   - Un solo ajuste por despacho: si ya está 'hecho' y la entrada sigue fallando por
+ *     faltante, se corta y se pide revisión manual.
+ *   - La salida NO se toca: ya está persistida y `enviarTransito` no la re-manda.
+ *
+ * @param {object} despacho - cabecera + items (recién leído de la BD)
+ * @param {string} salidaDocto - consecutivo de la salida
+ * @param {number} inicio - instante en que se tomó el lock (presupuesto del envío)
+ */
+async function enviarEntradaConAjuste(despacho, salidaDocto, inicio) {
+  try {
+    return await importarEntrada(despacho, salidaDocto);
+  } catch (err) {
+    const autoOn = ajusteAutoHabilitado();
+    const faltantes = autoOn ? detectarFaltantes(err.siesaData) : [];
+    if (!autoOn || !faltantes.length) throw err; // no es un faltante ajustable
+
+    console.log(
+      `[requisicion] despacho ${despacho.id}: entrada rechazada por faltante en destino — faltantes=${faltantes.length}`,
+    );
+
+    // Sin la migración 057 no hay dónde registrar el ajuste: no se hace.
+    if (!("siesa_entrada_ajuste_estado" in despacho)) {
+      console.warn(
+        `[requisicion] despacho ${despacho.id}: falta la migración 057 (siesa_entrada_ajuste_*). ` +
+          "NO se hace el ajuste automático de la entrada.",
+      );
+      throw err;
+    }
+
+    // Solo se (re)ajusta con estado null o 'fallido' (SIESA rechazó y no creó nada).
+    // 'hecho' = ya se ajustó; 'incierto' = se mandó el POST y no se sabe si entró:
+    // ajustar de nuevo podría duplicar inventario.
+    const estadoAjuste = despacho.siesa_entrada_ajuste_estado;
+    if (estadoAjuste === "hecho" || estadoAjuste === "incierto") {
+      const e = conSiesaData(
+        new Error(
+          estadoAjuste === "hecho"
+            ? `La entrada sigue sin stock en el destino tras un ajuste ya hecho: ${err.message}. ` +
+                "No se re-ajusta para no duplicar inventario — revisar manualmente en SIESA."
+            : `La entrada fue rechazada por faltante en el destino y un ajuste anterior quedó INCIERTO ` +
+                `(se envió y SIESA no respondió): ${err.message}. No se re-ajusta para no duplicar ` +
+                "inventario — revisar manualmente en SIESA si el ajuste entró.",
+        ),
+        err,
+      );
+      throw e;
+    }
+
+    const valido = validarFaltantesEntrada(despacho, faltantes, err.payload);
+    if (!valido.ok) {
+      console.warn(
+        `[requisicion] despacho ${despacho.id}: ajuste de la entrada NO se hace (${valido.motivo}).`,
+      );
+      throw err;
+    }
+
+    // C.O. del destino: debe estar mapeado EXPLÍCITAMENTE. Sin el respaldo de
+    // SIESA_IMPORTAR_CO, que mandaría el ajuste a un centro de operación equivocado.
+    if (!centroOperacionDeSede(valido.bodega)) {
+      console.warn(
+        `[requisicion] despacho ${despacho.id}: ajuste de la entrada NO se hace — la bodega destino ` +
+          `${valido.bodega} no tiene C.O. explícito en CENTROS_OPERACION.`,
+      );
+      throw err;
+    }
+
+    if (!cabeEnPresupuesto(inicio, AJUSTE_COSTO_MS + timeoutConectorMs())) {
+      const seg = Math.round((Date.now() - inicio) / 1000);
+      console.warn(
+        `[requisicion] despacho ${despacho.id}: ajuste de la entrada OMITIDO POR TIEMPO (${seg} s). Queda pendiente.`,
+      );
+      throw conSiesaData(
+        new Error(
+          `SIESA tardó ${seg} s en rechazar; no alcanzó el tiempo para el ajuste automático de la entrada en este intento. ` +
+            `Rechazo original: ${err.message}`,
+        ),
+        err,
+      );
+    }
+
+    // MARCA PREVIA, verificada, ANTES del POST: si el proceso muere o el POST da
+    // timeout, la fila ya dice 'incierto' y nadie re-ajusta a ciegas. Si la marca no
+    // se puede escribir, no se manda nada.
+    try {
+      await marcarVerificado(despacho.id, {
+        siesa_entrada_ajuste_estado: "incierto",
+        siesa_entrada_ajuste_error: null,
+      });
+    } catch (e) {
+      console.error(`[requisicion] despacho ${despacho.id}: ${e.message}. NO se hace el ajuste de la entrada.`);
+      throw err;
+    }
+    despacho.siesa_entrada_ajuste_estado = "incierto";
+
+    let aj;
+    try {
+      aj = await importarAjuste(despacho, faltantes, { bodega: valido.bodega });
+    } catch (e) {
+      // Rechazo definitivo = SIESA contestó (< 500) o ni siquiera se mandó el POST:
+      // no se creó nada, queda 'fallido' (se puede reintentar). Cualquier otra cosa
+      // (timeout, red, 5xx) es una incógnita y se queda 'incierto'.
+      const definitivo = e?.antesDelPost === true || (e?.httpStatus != null && e.httpStatus < 500);
+      const msg = String(e.message).slice(0, 1000);
+      if (definitivo) {
+        await marcar(despacho.id, {
+          siesa_entrada_ajuste_estado: "fallido",
+          siesa_entrada_ajuste_error: msg,
+        });
+        despacho.siesa_entrada_ajuste_estado = "fallido";
+        throw conSiesaData(new Error(`Ajuste de inventario de la entrada falló: ${e.message}`), err);
+      }
+      await marcar(despacho.id, { siesa_entrada_ajuste_error: msg });
+      const incierto = conSiesaData(
+        new Error(
+          `El ajuste de inventario de la entrada quedó INCIERTO (${e.message}). No se re-ajusta ni se ` +
+            "reintenta la entrada — revisar manualmente en SIESA si el ajuste entró.",
+        ),
+        err,
+      );
+      // Sin respuesta de SIESA al ajuste: que `sinRespuesta` lo clasifique incierto
+      // aunque el rechazo original de la entrada sí tuvo HTTP status.
+      incierto.ajusteIncierto = true;
+      throw incierto;
+    }
+
+    await marcar(despacho.id, {
+      siesa_entrada_ajuste_estado: "hecho",
+      siesa_entrada_ajuste_docto: aj.docto || null,
+      siesa_entrada_ajuste_at: new Date().toISOString(),
+      siesa_entrada_ajuste_payload: aj.payload || null,
+      siesa_entrada_ajuste_error: null,
+    });
+    despacho.siesa_entrada_ajuste_estado = "hecho";
+
+    const itemsTxt = faltantes.map((f) => `${f.item}×${f.cantidad}`).join(", ");
+    console.log(
+      `[requisicion] 🩹 despacho ${despacho.id}: ajuste en bodega destino ${valido.bodega} hecho (docto ${
+        aj.docto || "s/n"
+      }; ${itemsTxt}). Reintentando la entrada.`,
+    );
+
+    if (!cabeEnPresupuesto(inicio, timeoutConectorMs())) {
+      const seg = Math.round((Date.now() - inicio) / 1000);
+      throw conSiesaData(
+        new Error(
+          `El ajuste del destino quedó hecho pero tras ${seg} s no alcanzó el tiempo para reenviar la entrada en este ` +
+            `intento; se reenviará en la próxima corrida sin re-ajustar. Rechazo original: ${err.message}`,
+        ),
+        err,
+      );
+    }
+
+    // Reintento único: un segundo fallo se propaga tal cual.
+    return await importarEntrada(despacho, salidaDocto);
   }
 }
 
@@ -924,7 +1156,7 @@ async function enviarTransito(despacho, inicio = Date.now()) {
 
   let entrada;
   try {
-    entrada = await importarEntrada(despacho, salidaDocto);
+    entrada = await enviarEntradaConAjuste(despacho, salidaDocto, inicio);
   } catch (e) {
     if (!e.fase) e.fase = "entrada";
     throw e;
@@ -1373,6 +1605,7 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
             resultado: "solo salida",
             salida_docto: r.salidaDocto || null,
             ajuste: ajusteDelIntento(despacho),
+          ...ajusteEntradaLog(despacho),
             ...omitidosLog(despacho),
           }),
         });
@@ -1405,6 +1638,7 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
           salida_docto: r.salidaDocto || null,
           entrada_docto: r.docto || null,
           ajuste: ajusteDelIntento(despacho),
+          ...ajusteEntradaLog(despacho),
           ...omitidosLog(despacho),
         }),
       });
@@ -1451,6 +1685,7 @@ export async function enviarRequisicion(despachoOId, { forzar = false } = {}) {
           error: msg,
           http_status: err.httpStatus ?? null,
           ajuste: ajusteDelIntento(despacho),
+          ...ajusteEntradaLog(despacho),
           ...omitidosLog(despacho),
         }),
       });

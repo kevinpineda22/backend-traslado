@@ -670,9 +670,12 @@ export async function importarSalida(despacho) {
  * Importa la ENTRADA en tránsito (clase 66) referenciando el consecutivo de la
  * salida. SEGUNDO eslabón: solo tiene sentido con una salida ya aceptada.
  *
- * NO lleva ajuste de faltantes: la entrada no valida stock de la bodega origen
- * (eso lo hizo la salida), valida que el docto de tránsito exista. Si falla, el
- * orquestador reintenta SOLO la entrada (la salida ya está persistida).
+ * NO lleva ajuste de faltantes acá: este módulo solo importa. La entrada no valida
+ * stock de la bodega origen (eso lo hizo la salida), pero SÍ puede rechazarla un
+ * registro 470 si la BODEGA DESTINO tiene saldo negativo del ítem: la entrada no
+ * alcanzaría a dejarlo en cero o más. Ese caso lo resuelve el orquestador
+ * (`enviarEntradaConAjuste`, en requisicion.service). Si falla, el orquestador
+ * reintenta SOLO la entrada (la salida ya está persistida).
  *
  * @param {object} despacho
  * @param {string|number} salidaDocto - consecutivo de la salida (obligatorio)

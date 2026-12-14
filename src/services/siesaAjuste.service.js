@@ -668,9 +668,18 @@ function detalleError(data) {
  *
  * @param {object} despacho - cabecera del despacho (necesita `origen`)
  * @param {{item:string, bodega:string, cantidad:number}[]} faltantes
+ * @param {{bodega?:string}} [opciones] - bodega donde se ajusta. Por defecto el
+ *   ORIGEN del despacho (salida); la entrada pasa el DESTINO. El C.O. se resuelve
+ *   siempre a partir de esa bodega.
  * @returns {Promise<{ok:true, docto:string, respuesta:object, payload:object}>}
  * @throws {Error} si falta config, o si SIESA rechaza / no responde
  */
+/** Marca un error ocurrido ANTES de mandar el POST de escritura: no se creó nada. */
+function antesDelPost(err) {
+  err.antesDelPost = true;
+  return err;
+}
+
 function unidadesDelDespacho(despacho) {
   const mapa = new Map();
   for (const it of despacho?.traslados_items || []) {
@@ -679,17 +688,22 @@ function unidadesDelDespacho(despacho) {
   return mapa;
 }
 
-export async function importarAjuste(despacho, faltantes) {
-  const bodega = trim(despacho?.origen);
+export async function importarAjuste(despacho, faltantes, { bodega: bodegaAjuste } = {}) {
+  const bodega = trim(bodegaAjuste || despacho?.origen);
   const faltan = configAjusteFaltante(bodega);
   if (faltan.length) {
-    throw new Error(`No se puede ajustar inventario: falta ${faltan.join(", ")}`);
+    throw antesDelPost(new Error(`No se puede ajustar inventario: falta ${faltan.join(", ")}`));
   }
   if (!faltantes?.length) {
     return { ok: true, vacio: true, docto: null, respuesta: null, payload: null };
   }
 
-  const datos = await getDatosItems(faltantes.map((f) => f.item));
+  let datos;
+  try {
+    datos = await getDatosItems(faltantes.map((f) => f.item));
+  } catch (e) {
+    throw antesDelPost(e); // es una lectura: el POST de escritura nunca salió
+  }
   const unidades = unidadesDelDespacho(despacho);
   const lineas = faltantes.map((f) => ({
     item: f.item,
@@ -742,7 +756,11 @@ export async function importarAjuste(despacho, faltantes) {
   });
 
   if (status >= 400 || !respuestaOk(data)) {
-    throw new Error(`SIESA rechazó el ajuste [HTTP ${status}]: ${detalleError(data)}`);
+    const rechazo = new Error(`SIESA rechazó el ajuste [HTTP ${status}]: ${detalleError(data)}`);
+    // SIESA contestó: el orquestador distingue "rechazo con respuesta" de "sin respuesta".
+    rechazo.httpStatus = status;
+    rechazo.siesaData = data;
+    throw rechazo;
   }
 
   return {
