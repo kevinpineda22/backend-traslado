@@ -184,6 +184,37 @@ export async function reactivarParteCerrada(req, res, next) {
 }
 
 /**
+ * GET /api/grupos/:id/reprogramar-no-recolectado
+ * Vista previa de «Crear parte con lo no recolectado» (solo lectura): renglones elegibles, conteo por
+ * parte origen y una muestra. 409 PRIORIZACION_INACTIVA, 503 COLA_NO_DISPONIBLE (falta la 058).
+ */
+export async function previsualizarReprogramarNoRecolectado(req, res, next) {
+  try {
+    const data = await PriorizacionService.previsualizarReprogramarNoRecolectado(req.params.id);
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/grupos/:id/reprogramar-no-recolectado   body { admin }
+ * Crea UNA parte nueva con una copia de lo «cerrado sin recolectar» pendiente del grupo (reabre el
+ * grupo si estaba cerrado). { despacho_id, parte_num, renglones, renglones_origen, partes_origen,
+ * grupo_reabierto }. 409 NADA_QUE_REPROGRAMAR (también un segundo clic) | GRUPO_REABRIR_CONFLICTO.
+ */
+export async function reprogramarNoRecolectado(req, res, next) {
+  try {
+    const data = await PriorizacionService.reprogramarNoRecolectado(req.params.id, {
+      admin: req.body.admin,
+    });
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * POST /api/grupos/:id/cerrar   body { admin }
  * "Cerrar grupo" (admin, explícito): suelta a todos, devuelve la cola al Borrador de la ruta,
  * borra las partes vacías y cierra el grupo. Repetible (idempotente).

@@ -75,6 +75,18 @@ export const ERRORES_COLA = {
     "La parte no se puede reactivar: tiene productos recolectados o no se cerró sin recolectar.",
     "NO_REACTIVABLE",
   ],
+  // 058 (Crear parte con lo no recolectado): sin renglones elegibles (también un segundo clic) o el
+  // grupo cerrado no se puede reabrir porque ya hay otro grupo abierto en la misma ruta.
+  TRASLADOS_NADA_QUE_REPROGRAMAR: [
+    409,
+    "No hay productos sin recolectar pendientes de reprogramar en este grupo.",
+    "NADA_QUE_REPROGRAMAR",
+  ],
+  TRASLADOS_GRUPO_REABRIR_CONFLICTO: [
+    409,
+    "No se puede reabrir el grupo: ya hay otro grupo abierto para esta ruta. Cerralo antes de reprogramar.",
+    "GRUPO_REABRIR_CONFLICTO",
+  ],
 };
 
 // 55P03 = lock_not_available: una función con `lock_timeout` esperó de más el lock del grupo
@@ -111,7 +123,7 @@ function avisarAusenteUnaVez(nombre, error, migracion) {
   );
 }
 
-function traducirError(nombre, error) {
+function traducirError(nombre, error, migracion = "047") {
   const mensaje = String(error.message || "");
   // Clave EXACTA: el token TRASLADOS_XXX completo, no una subcadena (un mensaje futuro como
   // TRASLADOS_GRUPO_CERRADO_X no debe leerse como TRASLADOS_GRUPO_CERRADO).
@@ -131,7 +143,7 @@ function traducirError(nombre, error) {
   if (funcionAusente(error, nombre)) {
     const e = createError(
       503,
-      "La cola de despacho no está disponible todavía (falta aplicar la migración 047).",
+      `La cola de despacho no está disponible todavía (falta aplicar la migración ${migracion}).`,
     );
     e.codigo = "COLA_NO_DISPONIBLE";
     return e;
@@ -165,7 +177,7 @@ async function llamarRpc(nombre, args, { opcional = false, validar = null, migra
       await esperar(ESPERA_REINTENTO_MS);
       continue;
     }
-    throw traducirError(nombre, error);
+    throw traducirError(nombre, error, migracion ?? undefined);
   }
 }
 
@@ -290,6 +302,44 @@ export function reactivarParteCerrada({ grupoId, parteId, admin }) {
     { p_grupo: grupoId, p_parte: parteId, p_admin: admin },
     {
       validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.parte_id),
+    },
+  );
+}
+
+/**
+ * Vista previa de «Crear parte con lo no recolectado» (058), solo lectura: renglones elegibles,
+ * conteo por parte origen y una muestra. Sin la 058: 503 COLA_NO_DISPONIBLE (falla cerrado).
+ * Errores: 404 GRUPO_NO_EXISTE.
+ * @returns {Promise<{grupo_id: string, grupo_estado: string, renglones_origen: number, renglones: number,
+ *   partes_origen: object[], muestra: object[], reabre_grupo: boolean, bloqueado_por_grupo_abierto: boolean}>}
+ */
+export function conteoReprogramarNoRecolectado({ grupoId }) {
+  return llamarRpc(
+    "traslados_reprogramar_no_recolectado_conteo",
+    { p_grupo: grupoId },
+    {
+      migracion: "058",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.grupo_id),
+    },
+  );
+}
+
+/**
+ * «Crear parte con lo no recolectado» (058): copia a UNA parte nueva del grupo los renglones
+ * 'cerrado_sin_recolectar' aún no reprogramados (reabre el grupo si estaba cerrado). Atómico, bajo el
+ * lock del grupo. Sin la 058: 503 COLA_NO_DISPONIBLE (falla cerrado, no hay camino de respaldo).
+ * Errores: 400 USUARIO_VACIO, 404 GRUPO_NO_EXISTE, 409 NADA_QUE_REPROGRAMAR, GRUPO_REABRIR_CONFLICTO,
+ * ESTADO_CAMBIADO, 503 COLA_OCUPADA.
+ * @returns {Promise<{despacho_id: string, parte_num: number, renglones: number, renglones_origen: number,
+ *   partes_origen: object[], grupo_reabierto: boolean}>}
+ */
+export function reprogramarNoRecolectado({ grupoId, admin }) {
+  return llamarRpc(
+    "traslados_reprogramar_no_recolectado",
+    { p_grupo: grupoId, p_admin: admin },
+    {
+      migracion: "058",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),
     },
   );
 }

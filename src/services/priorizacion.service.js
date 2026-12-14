@@ -1423,6 +1423,54 @@ export async function reactivarParteCerrada(grupoId, parteId, { admin } = {}) {
   return ColaModel.reactivarParteCerrada({ grupoId, parteId, admin: adminId });
 }
 
+/* =============================================================================
+   «Crear parte con lo no recolectado» (058, solo admin, por GRUPO)
+
+   Copia (nunca mueve) a UNA parte nueva del grupo los renglones con motivo `cerrado_sin_recolectar`
+   de las partes que ya salieron de la recolección y que no se reprogramaron antes. Los originales
+   quedan intactos (historia, recepción, SIESA) y reciben una marca para no copiarse dos veces. Si el
+   grupo está cerrado se reabre dentro de la misma transacción. La regla de elegibilidad y la escritura
+   viven en la base (sql/058); acá van las guardas (grupo de Llano con priorización, admin).
+   ============================================================================= */
+
+/**
+ * Vista previa de «Crear parte con lo no recolectado». Solo lectura.
+ * 404 GRUPO / GRUPO_NO_EXISTE, 409 PRIORIZACION_INACTIVA (no es Llano o la bandera está apagada),
+ * 503 COLA_NO_DISPONIBLE (falta aplicar la 058).
+ *
+ * @returns {Promise<{grupo_id: string, grupo_estado: string, renglones_origen: number, renglones: number,
+ *   partes_origen: {parte_id: string, parte_num: number|null, estado: string, renglones: number}[],
+ *   muestra: object[], reabre_grupo: boolean, bloqueado_por_grupo_abierto: boolean}>}
+ *   `renglones`: los que tendría la parte nueva (tras fusionar iguales); `renglones_origen`: los que se marcarían
+ */
+export async function previsualizarReprogramarNoRecolectado(grupoId) {
+  await grupoConContexto(grupoId);
+  return ColaModel.conteoReprogramarNoRecolectado({ grupoId });
+}
+
+/**
+ * Admin: crea UNA parte nueva en el grupo con una copia de lo «cerrado sin recolectar» pendiente.
+ * Idempotente: sin elegibles (p. ej. un segundo clic) responde 409 NADA_QUE_REPROGRAMAR sin escribir.
+ * 400 ADMIN_REQUERIDO, 409 PRIORIZACION_INACTIVA | NADA_QUE_REPROGRAMAR | GRUPO_REABRIR_CONFLICTO |
+ * ESTADO_CAMBIADO, 503 COLA_OCUPADA | COLA_NO_DISPONIBLE (falta aplicar la 058).
+ *
+ * @returns {Promise<{despacho_id: string, parte_num: number, renglones: number, renglones_origen: number,
+ *   partes_origen: object[], grupo_reabierto: boolean}>}
+ */
+export async function reprogramarNoRecolectado(grupoId, { admin } = {}) {
+  await grupoConContexto(grupoId);
+  const adminId = nombreAdmin(admin);
+  const r = await ColaModel.reprogramarNoRecolectado({ grupoId, admin: adminId });
+  return {
+    despacho_id: r.despacho_id,
+    parte_num: Number(r.parte_num) || null,
+    renglones: Number(r.renglones) || 0,
+    renglones_origen: Number(r.renglones_origen) || 0,
+    partes_origen: Array.isArray(r.partes_origen) ? r.partes_origen : [],
+    grupo_reabierto: r.grupo_reabierto === true,
+  };
+}
+
 /**
  * Admin: pasa lo libre y sin tocar de una parte a una PARTE NUEVA del mismo grupo (continuación).
  * Es la mitad de "cerrar parte", expuesta sola para que el admin pueda partir sin cerrar.
