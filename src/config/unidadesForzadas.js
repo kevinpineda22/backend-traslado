@@ -17,6 +17,58 @@ const norm = (c) => String(c ?? "").trim().replace(/^0+/, "") || "0";
 /** UND por paquete de cada unidad. Fuente de verdad de los factores inyectados. */
 export const FACTOR_UNIDAD = { UND: 1, P6: 6, P15: 15, P25: 25, P30: 30 };
 
+/**
+ * Deja (unidad_medida, factor) coherentes antes de guardar un renglón que viene
+ * del cliente. Defensa en profundidad: el front ya no los mezcla, pero el backend
+ * no debe persistir "UND" con factor 25 (SIESA multiplicaría la cantidad por 25).
+ *
+ *   - UM vacía o 'UND' (sin importar mayúsculas)  → UM "UND", factor 1.
+ *   - UM empaque conocida sin factor válido       → factor de FACTOR_UNIDAD.
+ *   - Cualquier otro caso                         → se respeta el factor positivo dado
+ *                                                   (sin factor válido: 1).
+ *
+ * Un empaque conocido con factor positivo DISTINTO del canónico (P25 con 1, P6 con
+ * 25) NO se fuerza, solo se avisa: la capacidad es por destino (migración 042) y
+ * el P15 de Machado vale 12, no 15 (ver test/machado.revision.test.js).
+ *
+ * @param {string|null|undefined} unidadMedida
+ * @param {number|string|null|undefined} factor
+ * @param {string|number} [codigoItem] - solo para el log de la corrección
+ * @returns {{ unidad_medida: string, factor: number }}
+ */
+export function normalizarUmFactor(unidadMedida, factor, codigoItem = null) {
+  const um = String(unidadMedida ?? "").trim();
+  const clave = um.toUpperCase();
+  const dado = Number(factor);
+  const valido = Number.isFinite(dado) && dado > 0;
+  const hayFactor = factor !== null && factor !== undefined && factor !== "";
+
+  let resultado;
+  if (!um || clave === "UND") {
+    resultado = { unidad_medida: "UND", factor: 1 };
+  } else if (valido) {
+    resultado = { unidad_medida: unidadMedida, factor: dado };
+  } else {
+    resultado = { unidad_medida: unidadMedida, factor: FACTOR_UNIDAD[clave] ?? 1 };
+  }
+
+  const canonico = FACTOR_UNIDAD[clave];
+  if (valido && canonico && clave !== "UND" && dado !== canonico) {
+    console.warn(
+      `[unidades] Factor no canónico en ítem ${codigoItem ?? "?"}: UM=${um} factor=${dado} (canónico ${canonico}). Se respeta.`,
+    );
+  } else if (hayFactor && resultado.factor !== dado) {
+    console.warn(
+      `[unidades] Factor corregido en ítem ${codigoItem ?? "?"}: UM=${um || "(vacía)"} factor recibido=${factor} → ${resultado.factor}`,
+    );
+  } else if (!hayFactor && resultado.factor > 1) {
+    console.warn(
+      `[unidades] Factor inferido en ítem ${codigoItem ?? "?"}: UM=${um} sin factor → ${resultado.factor}`,
+    );
+  }
+  return resultado;
+}
+
 /* ─── 1. Unidad FORZADA (una sola, sin selector) ───────────────────────── */
 const FORZADAS_CRUDO = {
   P6: [

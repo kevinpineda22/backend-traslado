@@ -1,4 +1,5 @@
 import { supabase } from "../config/supabase.js";
+import { normalizarUmFactor, FACTOR_UNIDAD } from "../config/unidadesForzadas.js";
 import { createError } from "../middleware/errorHandler.js";
 import * as ContenedorModel from "./Contenedor.model.js";
 import { esMovibleAParte2 } from "./Despacho.model.js";
@@ -449,7 +450,13 @@ async function intentarEscrituraDespachador({ itemId, cantidad, agotado, motivo,
   if (nueva_um && nueva_um !== item.unidad_medida) {
     updatePayload.unidad_medida = nueva_um;
     updatePayload.cantidad_admin = pedido;
-    if (nuevo_factor) updatePayload.factor = nuevo_factor;
+    // Factor coherente con la UM nueva: pasar a UND siempre deja factor 1; un
+    // empaque conocido sin factor usa el canónico. Sin factor y UM no conocida
+    // se conserva el actual, como antes.
+    const coherente = normalizarUmFactor(nueva_um, nuevo_factor, item.codigo_item);
+    if (nuevo_factor || esUnd(nueva_um) || FACTOR_UNIDAD[String(nueva_um).trim().toUpperCase()]) {
+      updatePayload.factor = coherente.factor;
+    }
   }
 
   // UPDATE atado a lo que se leyó: mismo despacho y mismo dueño. Si otra escritura
@@ -579,13 +586,16 @@ export async function insertItemAuditor(despachoId, item) {
     return updateCantidadAuditor(existente.id, total);
   }
 
+  // UM y factor coherentes (UND siempre factor 1). Sin UM se deja null, como antes.
+  const umFactor = normalizarUmFactor(item.unidad_medida, item.factor, codigo);
   const { data, error } = await supabase
     .from(TABLE)
     .insert({
       despacho_id: despachoId,
       codigo_item: codigo,
       descripcion: item.descripcion || null,
-      unidad_medida: item.unidad_medida || null,
+      unidad_medida: item.unidad_medida ? umFactor.unidad_medida : null,
+      factor: umFactor.factor,
       // Grupo y subgrupo del catálogo (los completa `completarFichaItem`). Sin
       // esto el ítem agregado cae al final de la lista, en la bolsa de "Sin
       // grupo", justo donde nadie lo busca: es mercancía que llegó de sorpresa y

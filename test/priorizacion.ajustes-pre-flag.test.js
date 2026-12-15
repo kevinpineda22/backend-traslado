@@ -300,6 +300,50 @@ test("camino normal: el UPDATE escribe exactamente lo de siempre (misma fila, mi
   ]);
 });
 
+test("nueva_um 'UND' sin nuevo_factor deja factor 1 (no arrastra el 25 del empaque)", async () => {
+  bd.tablas.traslados_items.push(item(1, { unidad_medida: "P25", factor: 25, cantidad_admin: 2 }));
+  const escrito = await ItemModel.updateCantidadDespachador(
+    itemId(1), 30, false, null, "UND", 50, null, ANA, D,
+  );
+  assert.equal(escrito.unidad_medida, "UND");
+  assert.equal(escrito.factor, 1);
+});
+
+test("nueva_um 'P25' con nuevo_factor 1 se respeta y solo avisa (la capacidad es por destino)", async () => {
+  bd.tablas.traslados_items.push(item(1, { unidad_medida: "UND", factor: 1, cantidad_admin: 2 }));
+  const original = console.warn;
+  const avisos = [];
+  console.warn = (m) => avisos.push(String(m));
+  try {
+    const escrito = await ItemModel.updateCantidadDespachador(
+      itemId(1), 1, false, null, "P25", 2, 1, ANA, D,
+    );
+    assert.equal(escrito.unidad_medida, "P25");
+    assert.equal(escrito.factor, 1);
+  } finally {
+    console.warn = original;
+  }
+  assert.ok(avisos.some((a) => /no canónico/.test(a) && /P25/.test(a)));
+});
+
+test("nueva_um 'P6' sin nuevo_factor toma el factor canónico 6", async () => {
+  bd.tablas.traslados_items.push(item(1, { unidad_medida: "UND", factor: 1, cantidad_admin: 2 }));
+  const escrito = await ItemModel.updateCantidadDespachador(
+    itemId(1), 1, false, null, "P6", 2, null, ANA, D,
+  );
+  assert.equal(escrito.unidad_medida, "P6");
+  assert.equal(escrito.factor, 6);
+});
+
+test("ítem agregado por el auditor: UND con factor 25 se guarda con factor 1", async () => {
+  bd.tablas.traslados_despachos.push(despacho());
+  const r = await ItemModel.insertItemAuditor(D, {
+    codigo_item: "777", unidad_medida: "UND", factor: 25, cantidad_auditor: 3,
+  });
+  assert.equal(r.unidad_medida, "UND");
+  assert.equal(r.factor, 1);
+});
+
 test("cambio de unidad desde la escritura (nueva_um) sigue funcionando con la condición atada a la unidad vieja", async () => {
   bd.tablas.traslados_items.push(item(1, { unidad_medida: "P25", factor: 25, cantidad_admin: 2 }));
   const escrito = await ItemModel.updateCantidadDespachador(

@@ -1,4 +1,5 @@
 import { supabase } from "../config/supabase.js";
+import { normalizarUmFactor } from "../config/unidadesForzadas.js";
 import * as ConteoModel from "./RecepcionConteo.model.js";
 import * as ColaModel from "./Cola.model.js";
 import { leerPorIds } from "../services/lecturaPaginada.js";
@@ -187,12 +188,15 @@ function fotoPriorizacion(item) {
 }
 
 function filaBase(despachoId, item) {
+  // UM y factor siempre coherentes (ver normalizarUmFactor).
+  const { unidad_medida, factor } = normalizarUmFactor(item.unidad_medida, item.factor, item.codigo_item);
   return {
     despacho_id: despachoId,
     codigo_item: item.codigo_item,
     descripcion: item.descripcion,
-    unidad_medida: item.unidad_medida,
-    factor: item.factor ?? 1,
+    // Sin UM en el payload se deja sin UM (default de la base), como siempre.
+    unidad_medida: item.unidad_medida === undefined ? undefined : unidad_medida,
+    factor,
     rotacion: item.rotacion,
     grupo: item.grupo || null,
     // Snapshot de la categoría: si SIESA reclasifica el producto mañana, el
@@ -1221,8 +1225,8 @@ export async function editarItems(id, items) {
       despacho_id: id,
       codigo_item: String(it.codigo_item).trim(),
       descripcion: it.descripcion ?? null,
-      unidad_medida: it.unidad_medida ?? "UND",
-      factor: it.factor ?? 1,
+      // UM y factor coherentes: "UND" con factor 25 inflaba x25 la salida a SIESA.
+      ...normalizarUmFactor(it.unidad_medida, it.factor, it.codigo_item),
       rotacion: it.rotacion ?? null,
       grupo: it.grupo ?? null,
       categoria: it.categoria ?? null,
@@ -1886,7 +1890,7 @@ export async function agregarItemsBorrador(id, items) {
           // jueves conservaría un peso que puede haber cambiado en el maestro, y
           // el manifiesto saldría con el número viejo.
           peso_unitario: item.volumen ?? item.peso_unitario ?? null,
-          factor: item.factor ?? 1,
+          factor: normalizarUmFactor(item.unidad_medida, item.factor, item.codigo_item).factor,
           // Grupo/subgrupo del catálogo de HOY, por el mismo motivo que el peso: es
           // parte del snapshot del ítem. Además repuebla los renglones viejos que
           // quedaron con `grupo` en null y por eso salían al final de la lista del

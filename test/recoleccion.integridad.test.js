@@ -489,6 +489,24 @@ test("editar: un id de otro traslado no cambia el renglón ajeno ni cuenta como 
   assert.equal(bd.tablas.traslados_items.find((x) => x.id === itemId(1)).cantidad_admin, 10);
 });
 
+test("editar: un ítem nuevo UND con factor 25 se guarda con factor 1 (no inflar x25 a SIESA)", async () => {
+  bd.tablas.traslados_despachos.push(despacho({ estado: "Creado" }));
+  bd.tablas.traslados_items.push(item(0));
+
+  await DespachoModel.editarItems(D, [
+    { id: itemId(0), cantidad: 10 },
+    { codigo_item: "185325", unidad_medida: "UND", factor: 25, cantidad: 100 },
+    { codigo_item: "1222", unidad_medida: "P25", factor: 25, cantidad: 4 },
+    { codigo_item: "1231", unidad_medida: "P6", cantidad: 2 },
+  ]);
+
+  const nuevo = (cod) => itemsDe(D).find((x) => x.codigo_item === cod);
+  assert.equal(nuevo("185325").unidad_medida, "UND");
+  assert.equal(nuevo("185325").factor, 1);
+  assert.equal(nuevo("1222").factor, 25);
+  assert.equal(nuevo("1231").factor, 6);
+});
+
 test("crear: si fallan los renglones no queda una cabecera fantasma", async () => {
   bd.hooks.antesDe = (tabla, op) => {
     if (tabla === "traslados_items" && op === "insert") return { error: { message: "constraint" } };
