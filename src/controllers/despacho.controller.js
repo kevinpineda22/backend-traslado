@@ -569,3 +569,63 @@ export async function planilla(req, res, next) {
     next(error);
   }
 }
+
+/**
+ * GET /api/despachos/:id/cerrar-traslado
+ * Vista previa de «Cerrar traslado» de un despacho SUELTO (solo lectura): cuántos renglones se
+ * marcarían, cuántos ya están registrados y si es elegible (`elegible`, `razon`, `cierra`).
+ * 404 DESPACHO_NO_EXISTE, 409 PARTE_EN_GRUPO, 503 COLA_NO_DISPONIBLE (falta la 060).
+ */
+export async function previsualizarCierreDespacho(req, res, next) {
+  try {
+    const data = await DespachoService.previsualizarCierreDespacho(req.params.id);
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/despachos/:id/cerrar-traslado   body { admin }
+ * Cierra un despacho SUELTO En_recoleccion: lo sin registrar queda «Cerrado sin recolectar» y pasa a
+ * Pendiente_carga. { despacho_id, estado, inactivo, recolectados, marcados }.
+ * 409 PARTE_EN_GRUPO | ESTADO_NO_CERRABLE | NADA_RECOLECTADO | CONTENEDORES_ABIERTOS | ESTADO_CAMBIADO,
+ * 503 COLA_OCUPADA | COLA_NO_DISPONIBLE.
+ */
+export async function cerrarTrasladoSuelto(req, res, next) {
+  try {
+    const data = await DespachoService.cerrarDespachoSuelto(req.params.id, { admin: req.body?.admin });
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /api/despachos/:id/reprogramar
+ * Vista previa de «Crear traslado con lo no recolectado» de un despacho SUELTO: renglones elegibles y
+ * muestra (20). 404 DESPACHO_NO_EXISTE, 409 PARTE_EN_GRUPO, 503 COLA_NO_DISPONIBLE.
+ */
+export async function previsualizarReprogramarDespacho(req, res, next) {
+  try {
+    const data = await DespachoService.previsualizarReprogramarDespacho(req.params.id);
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/despachos/:id/reprogramar   body { admin }
+ * Crea un despacho suelto NUEVO (Creado) con lo «cerrado sin recolectar» pendiente.
+ * { despacho_id, despacho_origen_id, parte_num_bd, renglones, renglones_origen }.
+ * 409 NADA_QUE_REPROGRAMAR (también un segundo clic) | PARTE_EN_GRUPO | ESTADO_CAMBIADO.
+ */
+export async function reprogramarDespachoSuelto(req, res, next) {
+  try {
+    const data = await DespachoService.reprogramarDespachoSuelto(req.params.id, { admin: req.body?.admin });
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}

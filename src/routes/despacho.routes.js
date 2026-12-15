@@ -52,6 +52,22 @@ router.post("/:id/recolectar", validators.recolectar, DespachoController.recolec
 // Camión cargado: cierra la recolección CON el manifiesto y dispara SIESA.
 router.post("/:id/cargar", validators.cargarCamion, DespachoController.cargarCamion);
 router.get("/:id/manifiesto", DespachoController.obtenerManifiesto);
+// «Cerrar traslado» y «Crear traslado con lo no recolectado» de un despacho SUELTO (060, solo admin).
+// Dos segmentos: no chocan con "/:id". Los de un grupo siguen en /api/grupos/:id/partes/:parteId/....
+router.get("/:id/cerrar-traslado", validators.idParam, DespachoController.previsualizarCierreDespacho);
+router.post(
+  "/:id/cerrar-traslado",
+  validators.idParam,
+  validators.colaAdmin,
+  DespachoController.cerrarTrasladoSuelto,
+);
+router.get("/:id/reprogramar", validators.idParam, DespachoController.previsualizarReprogramarDespacho);
+router.post(
+  "/:id/reprogramar",
+  validators.idParam,
+  validators.colaAdmin,
+  DespachoController.reprogramarDespachoSuelto,
+);
 
 // Contenedores (migración 037). "/asignar" va ANTES de "/:cid/...": son rutas de
 // distinto largo así que no chocan, pero queda explícito.

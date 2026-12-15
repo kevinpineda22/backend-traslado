@@ -802,6 +802,9 @@ export async function abandonarRecoleccion(id, despachadorId, { sinGrupo = false
  * @returns {boolean}
  */
 export function esMovibleAParte2(item, estado = "En_recoleccion") {
+  // «Cerrado sin recolectar» (056/060) y lo ya reprogramado (059/060) pertenecen al flujo de cerrar /
+  // reprogramar: dividir no los mueve (duplicaría el producto con el traslado que crea «reprogramar»).
+  if (item.motivo === "cerrado_sin_recolectar" || item.reprogramado_en) return false;
   // Lo que no viajó: no hay nada físico que esté en el camión ni en SIESA (la
   // requisición solo lleva `cantidad_despachador > 0`), así que mandarlo de nuevo
   // no contradice ningún documento ya emitido.
@@ -810,6 +813,20 @@ export function esMovibleAParte2(item, estado = "En_recoleccion") {
   if (!noViajo) return false;
   if (estado === "En_recoleccion") return !item.motivo && !item.agotado;
   return true;
+}
+
+/**
+ * Siguiente `parte_num` de la cadena de un despacho suelto: mayor número entre el origen, sus hijos
+ * (parte_de = origen) y, si el origen es hijo de otro, su raíz y los hermanos (parte_de = raíz), más 1.
+ * Es el mismo criterio de sql/060 (`traslados_reprogramar_despacho`).
+ */
+async function siguienteParteNum(id, cab) {
+  const raiz = cab.parte_de;
+  const filtro = [`id.eq.${id}`, `parte_de.eq.${id}`, ...(raiz ? [`id.eq.${raiz}`, `parte_de.eq.${raiz}`] : [])].join(",");
+  const { data, error } = await supabase.from(TABLE).select("parte_num").or(filtro);
+  if (error) throw new Error(`Error al calcular el número de parte: ${error.message}`);
+  const mayor = (data || []).reduce((m, r) => Math.max(m, Number(r.parte_num) || 1), Number(cab.parte_num) || 1);
+  return mayor + 1;
 }
 
 /** Estados en los que NO se puede partir: todavía no salió nada que dejar atrás. */
@@ -866,7 +883,7 @@ const NO_PARTIBLES = ["Borrador", "Creado"];
 export async function dividirEnPartes(id, { grupoId = null, limpiarAsignacion = false } = {}) {
   const { data: cab } = await supabase
     .from(TABLE)
-    .select("estado, origen, destino, flujo, criterios, admin_id, inactivo, parte_num")
+    .select("estado, origen, destino, flujo, criterios, admin_id, inactivo, parte_num, parte_de")
     .eq("id", id)
     .single();
 
@@ -958,6 +975,7 @@ export async function dividirEnPartes(id, { grupoId = null, limpiarAsignacion = 
   // La parte 2 nace en "Creado" y SIN dueño: va al pool. El que empezó puede
   // estar de descanso o en otra sede mañana, y un traslado reservado a alguien
   // que no viene es un traslado que no sale.
+  const parteNum = await siguienteParteNum(id, cab);
   const { data: parte2, error: errCab } = await supabase
     .from(TABLE)
     .insert({
@@ -971,8 +989,9 @@ export async function dividirEnPartes(id, { grupoId = null, limpiarAsignacion = 
       disponible_at: ahora,
       publicado_at: ahora, // la parte 2 entra al pool: es una publicación
       parte_de: id,
-      // Si ya era una parte 2, la siguiente es la 3: dividir puede pasar de nuevo.
-      parte_num: (Number(cab.parte_num) || 1) + 1,
+      // Mayor parte_num de la cadena + 1 (el origen, sus hijos y sus hermanos): si ya hay una parte
+      // creada por «reprogramar» (060) o por otra división, la nueva no repite número.
+      parte_num: parteNum,
       // Si el despacho venía de un grupo de publicación (046), la parte 2 sigue en él.
       ...(grupoId ? { grupo_id: grupoId } : {}),
     })

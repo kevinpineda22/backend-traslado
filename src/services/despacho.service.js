@@ -24,6 +24,7 @@ import { fichaDeItem } from "./siesa.service.js";
 // Namespace: la foto de priorización y la revisión de buckets (solo Llano, solo con la
 // bandera encendida). Con la bandera apagada ninguna función de acá toca la base.
 import * as Priorizacion from "./priorizacion.service.js";
+import * as ColaModel from "../models/Cola.model.js";
 import * as GruposService from "./grupos.service.js";
 // Namespace a propósito, no import con nombre: los tests de recepción y
 // contenedores mockean siesa.service.js con una lista fija de exports, y un import
@@ -1570,6 +1571,117 @@ export async function generarPlanilla(despachoId, tipo) {
 
   const buffer = await workbook.xlsx.writeBuffer();
   return buffer;
+}
+
+/* =============================================================================
+   «Cerrar traslado» y «Crear traslado con lo no recolectado» de un despacho SUELTO (060)
+
+   Equivalen a la 056 / 059 pero para traslados_despachos.grupo_id IS NULL (típicamente flujo general),
+   que no tienen cola ni grupo. Solo administrador. La escritura (marcado + transición a Pendiente_carga,
+   o la copia al despacho nuevo) es atómica en la base; acá van las guardas, la validación de canastillas
+   y los efectos del cierre normal (auto-clasificación ABC, correo de cierre, correo «sin completar»).
+   ============================================================================= */
+
+function nombreAdminDespacho(admin) {
+  const nombre = typeof admin === "string" ? admin.trim() : "";
+  if (!nombre) {
+    const e = createError(400, "Falta identificar al administrador.");
+    e.codigo = "ADMIN_REQUERIDO";
+    throw e;
+  }
+  return nombre;
+}
+
+/** Vista previa de «Cerrar traslado» de un despacho suelto. Solo lectura. */
+export async function previsualizarCierreDespacho(id) {
+  return ColaModel.conteoCerrarDespacho({ despachoId: id });
+}
+
+/**
+ * Admin: cierra un despacho SUELTO que está En_recoleccion aunque queden renglones sin registrar.
+ *
+ *   1. Guardas con la vista previa de la base (404 DESPACHO_NO_EXISTE, 409 PARTE_EN_GRUPO |
+ *      ESTADO_NO_CERRABLE | NADA_RECOLECTADO): nada se escribe si falla.
+ *   2. Canastillas (`validarParaFinalizar`), igual que `cambiarEstado` -> Pendiente_carga. Si hay
+ *      abiertas o vacías lanza su error normal (409 CONTENEDORES_ABIERTOS | CONTENEDORES_VACIOS) y
+ *      NO se fuerza nada.
+ *   3. RPC atómica (060): marca lo sin tocar como `cerrado_sin_recolectar` y pasa a Pendiente_carga
+ *      (con recoleccion_finalizada_at y quién cerró).
+ *   4. Efectos del cierre normal y correo «cerrado sin completar»: best-effort, nunca tumban la
+ *      respuesta (el cierre ya está escrito).
+ *
+ * @returns {Promise<{despacho_id: string, estado: string, inactivo: boolean, recolectados: number, marcados: number}>}
+ */
+export async function cerrarDespachoSuelto(id, { admin } = {}) {
+  const nombre = nombreAdminDespacho(admin);
+
+  const previo = await ColaModel.conteoCerrarDespacho({ despachoId: id });
+  if (!previo.elegible) {
+    const e =
+      previo.razon === "NADA_RECOLECTADO"
+        ? createError(
+            409,
+            "No se ha registrado ningún producto en este traslado, por lo que no se puede cerrar. Descártelo o elimínelo en su lugar.",
+          )
+        : createError(409, "El traslado no se puede cerrar: debe estar activo y en recolección. Actualice la pantalla.");
+    e.codigo = previo.razon === "NADA_RECOLECTADO" ? "NADA_RECOLECTADO" : "ESTADO_NO_CERRABLE";
+    throw e;
+  }
+
+  await ContenedoresService.validarParaFinalizar(id);
+
+  const r = await ColaModel.cerrarDespacho({ despachoId: id, admin: nombre });
+
+  try {
+    await efectosPostCierreRecoleccion(id, { alcance: null });
+  } catch (err) {
+    console.error(`[despacho] cerrar traslado: los efectos del cierre de ${id} fallaron: ${err?.message}`);
+  }
+  try {
+    const despacho = await DespachoModel.findById(id);
+    if (despacho) {
+      await NotificacionesCierre.notificarTrasladoCerradoSinCompletar?.(despacho, {
+        usuario: nombre,
+        cerradoAt: r.despacho?.cerrado_sin_recolectar_at ?? null,
+        inactivo: false,
+      });
+    }
+  } catch (err) {
+    console.error(`[despacho] cerrar traslado: el correo de ${id} falló: ${err?.message}`);
+  }
+
+  return {
+    despacho_id: id,
+    estado: r.estado,
+    inactivo: r.inactivo === true,
+    recolectados: Number(r.recolectados) || 0,
+    marcados: Number(r.marcados) || 0,
+  };
+}
+
+/** Vista previa de «Crear traslado con lo no recolectado» de un despacho suelto. Solo lectura. */
+export async function previsualizarReprogramarDespacho(id) {
+  return ColaModel.conteoReprogramarDespacho({ despachoId: id });
+}
+
+/**
+ * Admin: crea UN despacho suelto nuevo (Creado, sin dueño) con una copia de lo «cerrado sin recolectar»
+ * aún no reprogramado de este. Idempotente: sin elegibles (p. ej. un segundo clic) responde
+ * 409 NADA_QUE_REPROGRAMAR sin escribir.
+ *
+ * @returns {Promise<{despacho_id: string, despacho_origen_id: string, parte_num_bd: number|null,
+ *   renglones: number, renglones_origen: number}>}
+ */
+export async function reprogramarDespachoSuelto(id, { admin } = {}) {
+  const nombre = nombreAdminDespacho(admin);
+  const r = await ColaModel.reprogramarDespacho({ despachoId: id, admin: nombre });
+  return {
+    despacho_id: r.despacho_id,
+    despacho_origen_id: r.despacho_origen_id,
+    parte_num_bd: Number(r.parte_num_bd) || null,
+    renglones: Number(r.renglones) || 0,
+    renglones_origen: Number(r.renglones_origen) || 0,
+  };
 }
 
 // Cierre automático de partes de la cola (R9.2): cuando una parte queda resuelta, el servicio de

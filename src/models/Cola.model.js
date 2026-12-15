@@ -89,6 +89,24 @@ export const ERRORES_COLA = {
     "GRUPO_REABRIR_CONFLICTO",
   ],
   TRASLADOS_PARTE_SIN_GRUPO: [409, "La parte no pertenece a un grupo de publicación.", "PARTE_SIN_GRUPO"],
+  // 060 (cerrar / crear traslado con lo no recolectado de un despacho SUELTO).
+  TRASLADOS_DESPACHO_REQUERIDO: [400, "Falta el despacho.", "DESPACHO_REQUERIDO"],
+  TRASLADOS_DESPACHO_NO_EXISTE: [404, "El despacho no existe.", "DESPACHO_NO_EXISTE"],
+  TRASLADOS_PARTE_EN_GRUPO: [
+    409,
+    "Este traslado pertenece a un grupo de publicación: use el flujo del grupo (cerrar traslado / reprogramar parte).",
+    "PARTE_EN_GRUPO",
+  ],
+  TRASLADOS_ESTADO_NO_CERRABLE: [
+    409,
+    "El traslado no se puede cerrar: debe estar activo y en recolección. Actualice la pantalla.",
+    "ESTADO_NO_CERRABLE",
+  ],
+  TRASLADOS_NADA_RECOLECTADO: [
+    409,
+    "No se ha registrado ningún producto en este traslado, por lo que no se puede cerrar. Descártelo o elimínelo en su lugar.",
+    "NADA_RECOLECTADO",
+  ],
 };
 
 // 55P03 = lock_not_available: una función con `lock_timeout` esperó de más el lock del grupo
@@ -344,6 +362,78 @@ export function reprogramarParte({ parteId, admin }) {
     { p_parte: parteId, p_admin: admin },
     {
       migracion: "059",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),
+    },
+  );
+}
+
+/**
+ * Vista previa de «Cerrar traslado» de un despacho SUELTO (060), solo lectura. Sin la 060: 503
+ * COLA_NO_DISPONIBLE (falla cerrado). Errores: 404 DESPACHO_NO_EXISTE, 409 PARTE_EN_GRUPO.
+ * @returns {Promise<{despacho_id: string, estado: string, flujo: string, inactivo: boolean, total: number,
+ *   recolectados: number, marcados: number, elegible: boolean, razon: string|null, cierra: boolean}>}
+ */
+export function conteoCerrarDespacho({ despachoId }) {
+  return llamarRpc(
+    "traslados_cerrar_despacho_conteo",
+    { p_despacho: despachoId },
+    {
+      migracion: "060",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),
+    },
+  );
+}
+
+/**
+ * «Cerrar traslado» de un despacho SUELTO (060): marca lo sin tocar como cerrado_sin_recolectar y lo pasa
+ * a Pendiente_carga, atómico bajo el lock del despacho. Sin la 060: 503 COLA_NO_DISPONIBLE.
+ * Errores: 400 USUARIO_VACIO | DESPACHO_REQUERIDO, 404 DESPACHO_NO_EXISTE, 409 PARTE_EN_GRUPO,
+ * ESTADO_NO_CERRABLE, NADA_RECOLECTADO, ESTADO_CAMBIADO, 503 COLA_OCUPADA.
+ * @returns {Promise<{despacho_id: string, estado: string, inactivo: boolean, recolectados: number,
+ *   marcados: number, despacho: object}>}
+ */
+export function cerrarDespacho({ despachoId, admin }) {
+  return llamarRpc(
+    "traslados_cerrar_despacho",
+    { p_despacho: despachoId, p_admin: admin },
+    {
+      migracion: "060",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),
+    },
+  );
+}
+
+/**
+ * Vista previa de «Crear traslado con lo no recolectado» de un despacho SUELTO (060), solo lectura.
+ * Sin la 060: 503 COLA_NO_DISPONIBLE. Errores: 404 DESPACHO_NO_EXISTE, 409 PARTE_EN_GRUPO.
+ * @returns {Promise<{despacho_id: string, despacho_origen_id: string, estado: string, flujo: string,
+ *   origen: string, destino: string, renglones_origen: number, renglones: number, muestra: object[]}>}
+ */
+export function conteoReprogramarDespacho({ despachoId }) {
+  return llamarRpc(
+    "traslados_reprogramar_despacho_conteo",
+    { p_despacho: despachoId },
+    {
+      migracion: "060",
+      validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),
+    },
+  );
+}
+
+/**
+ * «Crear traslado con lo no recolectado» de un despacho SUELTO (060): copia a UN despacho suelto nuevo los
+ * renglones 'cerrado_sin_recolectar' aún no reprogramados. Atómico, bajo el lock del despacho origen.
+ * Errores: 400 USUARIO_VACIO | DESPACHO_REQUERIDO, 404 DESPACHO_NO_EXISTE, 409 PARTE_EN_GRUPO,
+ * NADA_QUE_REPROGRAMAR, ESTADO_CAMBIADO, 503 COLA_OCUPADA | COLA_NO_DISPONIBLE.
+ * @returns {Promise<{despacho_id: string, despacho_origen_id: string, parte_num_bd: number, renglones: number,
+ *   renglones_origen: number}>}
+ */
+export function reprogramarDespacho({ despachoId, admin }) {
+  return llamarRpc(
+    "traslados_reprogramar_despacho",
+    { p_despacho: despachoId, p_admin: admin },
+    {
+      migracion: "060",
       validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),
     },
   );

@@ -373,3 +373,82 @@ test("cerrado con MUCHOS renglones: se mudan todos, en tandas", async () => {
   // Y todos llegan limpios, no solo los de la primera tanda.
   assert.ok(itemsDe(parte2.id).every((it) => it.motivo === null && it.agotado === false));
 });
+
+/* =============================================================================
+   Dividir vs «Cerrar traslado» / «Reprogramar» (056, 059, 060)
+
+   Lo `cerrado_sin_recolectar` y lo ya reprogramado pertenecen al flujo de cerrar / reprogramar: dividir
+   NO los mueve (duplicaría el producto con el traslado que crea «reprogramar»). Y el parte_num de la
+   parte 2 es el mayor de la cadena + 1, así que no choca con uno creado por «reprogramar».
+   ============================================================================= */
+
+test("esMovibleAParte2: cerrado_sin_recolectar y reprogramado_en NO se mudan (ni en recolección ni cerrado)", () => {
+  const { esMovibleAParte2 } = DespachoModel;
+  for (const estado of ["En_recoleccion", "Pendiente_carga", "Recolectado"]) {
+    assert.equal(esMovibleAParte2(item(1, { motivo: "cerrado_sin_recolectar", cantidad_despachador: 0 }), estado), false, estado);
+    assert.equal(esMovibleAParte2(item(2, { motivo: "cerrado_sin_recolectar", cantidad_despachador: null }), estado), false, estado);
+    assert.equal(esMovibleAParte2(item(3, { cantidad_despachador: 0, reprogramado_en: NUEVA }), estado), false, estado);
+  }
+  // Sin regresión: un cero sin motivo sigue siendo movible.
+  assert.equal(esMovibleAParte2(item(4, { cantidad_despachador: 0 }), "Pendiente_carga"), true);
+});
+
+const NUEVA = "d0000000-0000-4000-8000-0000000000aa";
+
+test("dividir después de cerrar: los cerrados sin recolectar y los reprogramados se quedan; el resto se muda", async () => {
+  bd.tablas.traslados_despachos.push(despacho({ estado: CERRADO }));
+  bd.tablas.traslados_items.push(
+    item(1, { cantidad_despachador: 10 }),
+    item(2, { cantidad_despachador: 0, motivo: "cerrado_sin_recolectar" }),
+    item(3, { cantidad_despachador: 0, motivo: "cerrado_sin_recolectar", reprogramado_en: NUEVA }),
+    item(4, { cantidad_despachador: 0 }),
+  );
+  const { parte2, movidos } = await DespachoModel.dividirEnPartes(D);
+  assert.equal(movidos, 1);
+  assert.deepEqual(itemsDe(parte2.id).map((it) => it.id), [itemId(4)]);
+  assert.deepEqual(itemsDe(D).map((it) => it.id).sort(), [itemId(1), itemId(2), itemId(3)].sort());
+  const [cab] = await DespachoModel.findAllWithResumen({});
+  assert.equal(cab.resumen.movibles, 0, "el monitor ya no ofrece mover lo cerrado");
+});
+
+test("dividir: solo lo cerrado sin recolectar no cuenta como pendiente (409, no se parte nada)", async () => {
+  bd.tablas.traslados_despachos.push(despacho({ estado: CERRADO }));
+  bd.tablas.traslados_items.push(
+    item(1, { cantidad_despachador: 10 }),
+    item(2, { cantidad_despachador: 0, motivo: "cerrado_sin_recolectar" }),
+  );
+  await assert.rejects(DespachoModel.dividirEnPartes(D), (e) => e.statusCode === 409);
+  assert.equal(bd.tablas.traslados_despachos.length, 1);
+});
+
+test("parte_num de la parte 2 = mayor de la cadena + 1 (no repite el de un hermano creado por reprogramar)", async () => {
+  const HIJA = "d0000000-0000-4000-8000-0000000000b1";
+  bd.tablas.traslados_despachos.push(
+    despacho({ estado: CERRADO, parte_num: 1 }),
+    despacho({ id: HIJA, estado: "Creado", parte_num: 2, parte_de: D }), // la creó «reprogramar» (o un dividir previo)
+  );
+  bd.tablas.traslados_items.push(item(1, { cantidad_despachador: 10 }), item(2, { cantidad_despachador: 0 }));
+  const { parte2 } = await DespachoModel.dividirEnPartes(D);
+  assert.equal(parte2.parte_num, 3);
+  assert.equal(parte2.parte_de, D);
+});
+
+test("parte_num sin hermanos: origen + 1 como siempre; desde una hija considera raíz y hermanos", async () => {
+  bd.tablas.traslados_despachos.push(despacho({ estado: CERRADO, parte_num: null }));
+  bd.tablas.traslados_items.push(item(1, { cantidad_despachador: 10 }), item(2, { cantidad_despachador: 0 }));
+  assert.equal((await DespachoModel.dividirEnPartes(D)).parte2.parte_num, 2);
+
+  const RAIZ = "d0000000-0000-4000-8000-0000000000c1";
+  const HIJA = "d0000000-0000-4000-8000-0000000000c2";
+  const HERMANA = "d0000000-0000-4000-8000-0000000000c3";
+  bd.tablas.traslados_despachos.push(
+    despacho({ id: RAIZ, estado: CERRADO, parte_num: 1 }),
+    despacho({ id: HIJA, estado: CERRADO, parte_num: 2, parte_de: RAIZ }),
+    despacho({ id: HERMANA, estado: "Creado", parte_num: 5, parte_de: RAIZ }),
+  );
+  bd.tablas.traslados_items.push(
+    item(10, { despacho_id: HIJA, cantidad_despachador: 3 }),
+    item(11, { despacho_id: HIJA, cantidad_despachador: 0 }),
+  );
+  assert.equal((await DespachoModel.dividirEnPartes(HIJA)).parte2.parte_num, 6);
+});
