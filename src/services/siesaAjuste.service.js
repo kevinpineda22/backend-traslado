@@ -1,7 +1,7 @@
 import axios from "axios";
 import "dotenv/config";
 import { ejecutarConsulta } from "../config/connekta.js";
-import { resolverCO, fechaSiesa, unidadSiesa } from "./siesaRequisicion.service.js";
+import { resolverCO, fechaSiesa, fechaForzadaSiesa, unidadSiesa } from "./siesaRequisicion.service.js";
 import { sandboxOn } from "../config/sandbox.js";
 import { AJUSTE_TIMEOUT_MS } from "../config/siesaTiempos.js";
 
@@ -36,7 +36,7 @@ import { AJUSTE_TIMEOUT_MS } from "../config/siesaTiempos.js";
      F_CONSEC_AUTO_REG   = 1   → el consecutivo lo asigna SIESA
 
    ── De dónde sale cada valor variable ──
-     FECHA_DOCTO      fechaSiesa() en hora Colombia (AAAAMMDD)
+     FECHA_DOCTO      siesa_fecha_documento si el despacho la tiene; si no, fechaSiesa() en hora Colombia (AAAAMMDD)
      BODEGA           origen del despacho (donde insertamos el stock)
      C.O MOVIMIENTO   resolverCO(origen)
      ITEM / CANTIDAD  del faltante que reportó SIESA (registro 470)
@@ -688,6 +688,15 @@ function unidadesDelDespacho(despacho) {
   return mapa;
 }
 
+/**
+ * Fecha (AAAAMMDD) del documento de ajuste: la forzada del despacho si la tiene
+ * (`siesa_fecha_documento`), para que cuadre con la salida y la entrada; si no,
+ * hoy en hora Colombia como siempre. Sirve para el ajuste de salida y el de entrada.
+ */
+export function fechaAjusteSiesa(despacho) {
+  return fechaForzadaSiesa(despacho) ?? fechaSiesa(new Date());
+}
+
 export async function importarAjuste(despacho, faltantes, { bodega: bodegaAjuste } = {}) {
   const bodega = trim(bodegaAjuste || despacho?.origen);
   const faltan = configAjusteFaltante(bodega);
@@ -721,7 +730,7 @@ export async function importarAjuste(despacho, faltantes, { bodega: bodegaAjuste
   const payload = armarPayloadAjuste({
     bodega,
     co: resolverCO(bodega),
-    fecha: fechaSiesa(new Date()),
+    fecha: fechaAjusteSiesa(despacho),
     lineas,
   });
 

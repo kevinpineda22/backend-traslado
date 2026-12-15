@@ -231,6 +231,57 @@ export function fechaSiesa(d = new Date()) {
 }
 
 /**
+ * Fecha forzada del documento (columna `siesa_fecha_documento`, migración 063),
+ * en AAAAMMDD. `null` si el despacho no tiene fecha forzada.
+ *
+ * Supabase devuelve las columnas `date` como 'YYYY-MM-DD'. Se parte el texto a
+ * mano: pasarlo por `new Date()` lo interpreta como medianoche UTC y la
+ * conversión a hora Colombia lo corre al día ANTERIOR.
+ *
+ * Si el valor existe pero no es una fecha válida lanza error: caer en silencio a
+ * la fecha de hoy fecharía el documento contabilizado en un día equivocado.
+ *
+ * @param {object} despacho
+ * @returns {string|null} AAAAMMDD o null
+ */
+export function fechaForzadaSiesa(despacho) {
+  const crudo = despacho?.siesa_fecha_documento;
+  if (crudo === null || crudo === undefined || crudo === "") return null;
+
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(crudo));
+  const valida =
+    m &&
+    (() => {
+      const [, a, mes, d] = m;
+      const f = new Date(Date.UTC(Number(a), Number(mes) - 1, Number(d)));
+      return (
+        f.getUTCFullYear() === Number(a) &&
+        f.getUTCMonth() === Number(mes) - 1 &&
+        f.getUTCDate() === Number(d)
+      );
+    })();
+  if (!valida) {
+    throw new Error(
+      `siesa_fecha_documento inválida (${JSON.stringify(crudo)}): se espera una fecha YYYY-MM-DD`,
+    );
+  }
+  return `${m[1]}${m[2]}${m[3]}`;
+}
+
+/**
+ * Fecha (AAAAMMDD) de la salida y la entrada: la forzada si el despacho la tiene;
+ * si no, la de siempre (`updated_at` en hora Colombia).
+ *
+ * @param {object} despacho
+ * @returns {string} AAAAMMDD
+ */
+export function fechaDocumentoSiesa(despacho) {
+  return (
+    fechaForzadaSiesa(despacho) ?? fechaSiesa(new Date(despacho?.updated_at || Date.now()))
+  );
+}
+
+/**
  * Ítems que van al plano SIESA: recolectados (cantidad_despachador > 0) y NO
  * excluidos a mano por el admin.
  *
@@ -412,7 +463,7 @@ function construirMovimientos(items, { co, tipoDocto, bodega, motivo }) {
  */
 export function armarSalida(despacho) {
   const items = itemsRecolectados(despacho);
-  const fecha = fechaSiesa(new Date(despacho.updated_at || Date.now()));
+  const fecha = fechaDocumentoSiesa(despacho);
   const coOrigen = resolverCO(despacho.origen);
 
   const documento = {
@@ -453,7 +504,7 @@ export function armarSalida(despacho) {
  */
 export function armarEntrada(despacho, salidaDocto) {
   const items = itemsRecolectados(despacho);
-  const fecha = fechaSiesa(new Date(despacho.updated_at || Date.now()));
+  const fecha = fechaDocumentoSiesa(despacho);
   const coOrigen = resolverCO(despacho.origen);
   const coDestino = resolverCO(despacho.destino);
 
