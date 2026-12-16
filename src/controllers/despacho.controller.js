@@ -602,13 +602,15 @@ export async function cerrarTrasladoSuelto(req, res, next) {
 }
 
 /**
- * GET /api/despachos/:id/reprogramar
- * Vista previa de «Crear traslado con lo no recolectado» de un despacho SUELTO: renglones elegibles y
- * muestra (20). 404 DESPACHO_NO_EXISTE, 409 PARTE_EN_GRUPO, 503 COLA_NO_DISPONIBLE.
+ * GET /api/despachos/:id/reprogramar[?motivos=a,b]
+ * Vista previa de «Crear segunda parte con pendientes» de un despacho SUELTO: renglones elegibles, desglose
+ * por motivo (`por_motivo`) y muestra (20). Sin `motivos` se calcula con los de por defecto (065). 404 DESPACHO_NO_EXISTE, 409 PARTE_EN_GRUPO, 503 COLA_NO_DISPONIBLE.
  */
 export async function previsualizarReprogramarDespacho(req, res, next) {
   try {
-    const data = await DespachoService.previsualizarReprogramarDespacho(req.params.id);
+    const data = await DespachoService.previsualizarReprogramarDespacho(req.params.id, {
+      motivos: req.motivosReprogramar,
+    });
     res.json({ ok: true, data });
   } catch (error) {
     next(error);
@@ -616,14 +618,18 @@ export async function previsualizarReprogramarDespacho(req, res, next) {
 }
 
 /**
- * POST /api/despachos/:id/reprogramar   body { admin }
- * Crea un despacho suelto NUEVO (Creado) con lo «cerrado sin recolectar» pendiente.
+ * POST /api/despachos/:id/reprogramar   body { admin, motivos? }
+ * Crea un despacho suelto NUEVO (Creado) con lo pendiente de los motivos elegidos (por defecto: surtido
+ * parcial y cerrado sin recolectar; 065). Cero despachado = todo lo pedido; parcial = el remanente.
  * { despacho_id, despacho_origen_id, parte_num_bd, renglones, renglones_origen }.
  * 409 NADA_QUE_REPROGRAMAR (también un segundo clic) | PARTE_EN_GRUPO | ESTADO_CAMBIADO.
  */
 export async function reprogramarDespachoSuelto(req, res, next) {
   try {
-    const data = await DespachoService.reprogramarDespachoSuelto(req.params.id, { admin: req.body?.admin });
+    const data = await DespachoService.reprogramarDespachoSuelto(req.params.id, {
+      admin: req.body?.admin,
+      motivos: req.body?.motivos,
+    });
     res.json({ ok: true, data });
   } catch (error) {
     next(error);

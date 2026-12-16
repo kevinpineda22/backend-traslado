@@ -83,12 +83,13 @@ test("rutas: GET (vista previa) y POST (solo admin) por parte, con sus validador
   assert.deepEqual(buscar("get", "/:id/partes/:parteId/reprogramar")?.pasos, [
     validators.idParam,
     validators.parteParam,
+    validators.motivosReprogramarQuery,
     Controller.previsualizarReprogramarParte,
   ]);
   assert.deepEqual(buscar("post", "/:id/partes/:parteId/reprogramar")?.pasos, [
     validators.idParam,
     validators.parteParam,
-    validators.colaAdmin,
+    validators.reprogramar,
     Controller.reprogramarParte,
   ]);
   assert.equal(rutas.some((r) => r.ruta.includes("reprogramar-no-recolectado")), false);
@@ -96,15 +97,51 @@ test("rutas: GET (vista previa) y POST (solo admin) por parte, con sus validador
 });
 
 test("validador del POST: exige `admin`", async () => {
-  assert.equal((await correr(validators.colaAdmin, { body: { admin: "adm@x.com" } })).siguio, true);
-  assert.equal((await correr(validators.colaAdmin, { body: {} })).status, 400);
-  assert.equal((await correr(validators.colaAdmin, { body: { usuario: "ana" } })).status, 400);
+  assert.equal((await correr(validators.reprogramar, { body: { admin: "adm@x.com" } })).siguio, true);
+  assert.equal((await correr(validators.reprogramar, { body: {} })).status, 400);
+  assert.equal((await correr(validators.reprogramar, { body: { usuario: "ana" } })).status, 400);
+});
+
+test("validador del POST (065): `motivos` es opcional, de lista cerrada y no vacio", async () => {
+  const ok = await correr(validators.reprogramar, {
+    body: { admin: "adm@x.com", motivos: ["surtido_parcial", "inventario_inflado", "en_custodia"] },
+  });
+  assert.equal(ok.siguio, true);
+  assert.deepEqual(ok.req.body.motivos, ["surtido_parcial", "inventario_inflado", "en_custodia"]);
+  assert.equal((await correr(validators.reprogramar, { body: { admin: "a", motivos: [] } })).status, 400);
+  assert.equal((await correr(validators.reprogramar, { body: { admin: "a", motivos: ["inventado"] } })).status, 400);
+  assert.equal((await correr(validators.reprogramar, { body: { admin: "a", motivos: "surtido_parcial" } })).status, 400);
+});
+
+test("query del GET (065): `?motivos=a,b` se valida y se deja en req.motivosReprogramar", async () => {
+  const sin = await correr(validators.motivosReprogramarQuery, { query: {} });
+  assert.equal(sin.siguio, true);
+  assert.equal(sin.req.motivosReprogramar, undefined);
+  const con = await correr(validators.motivosReprogramarQuery, {
+    query: { motivos: "surtido_parcial, en_custodia,surtido_parcial" },
+  });
+  assert.deepEqual(con.req.motivosReprogramar, ["surtido_parcial", "en_custodia"]);
+  assert.equal((await correr(validators.motivosReprogramarQuery, { query: { motivos: "x" } })).status, 400);
+  assert.equal((await correr(validators.motivosReprogramarQuery, { query: { motivos: "" } })).status, 400);
 });
 
 test("GET: grupo y parte de la URL; responde { ok, data }", async () => {
   const s = await correr(Controller.previsualizarReprogramarParte, { params: { id: GRUPO, parteId: PARTE } });
-  assert.deepEqual(llamadas[0], { nombre: "previsualizarReprogramarParte", args: [GRUPO, PARTE] });
+  assert.deepEqual(llamadas[0], { nombre: "previsualizarReprogramarParte", args: [GRUPO, PARTE, { motivos: undefined }] });
   assert.deepEqual(s.body, { ok: true, data: { hecho: "previsualizarReprogramarParte" } });
+});
+
+test("GET y POST (065): pasan los motivos elegidos al servicio", async () => {
+  await correr(Controller.previsualizarReprogramarParte, {
+    params: { id: GRUPO, parteId: PARTE },
+    motivosReprogramar: ["en_custodia"],
+  });
+  assert.deepEqual(llamadas[0].args[2], { motivos: ["en_custodia"] });
+  await correr(Controller.reprogramarParte, {
+    params: { id: GRUPO, parteId: PARTE },
+    body: { admin: "adm@x.com", motivos: ["surtido_parcial", "en_custodia"] },
+  });
+  assert.deepEqual(llamadas[1].args[2], { admin: "adm@x.com", motivos: ["surtido_parcial", "en_custodia"] });
 });
 
 test("POST: grupo, parte y admin del body; responde { ok, data }", async () => {
@@ -112,7 +149,7 @@ test("POST: grupo, parte y admin del body; responde { ok, data }", async () => {
     params: { id: GRUPO, parteId: PARTE },
     body: { admin: "adm@x.com" },
   });
-  assert.deepEqual(llamadas[0], { nombre: "reprogramarParte", args: [GRUPO, PARTE, { admin: "adm@x.com" }] });
+  assert.deepEqual(llamadas[0], { nombre: "reprogramarParte", args: [GRUPO, PARTE, { admin: "adm@x.com", motivos: undefined }] });
   assert.deepEqual(s.body, { ok: true, data: { hecho: "reprogramarParte" } });
 });
 

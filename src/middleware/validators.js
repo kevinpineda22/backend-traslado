@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { PLACA_MAX, ERROR_PLACA_LARGA } from "../config/placa.js";
 import { UNIVERSO_MAX } from "../services/priorizacionBuckets.js";
+import { MOTIVOS_REPROGRAMABLES } from "../config/motivos.js";
 
 // Ítem tal como lo manda el admin al crear un despacho o al engordar un borrador.
 const itemAdminSchema = z.object({
@@ -97,6 +98,17 @@ const colaForzarCierreSchema = z.object({
     .trim()
     .min(1, "admin es requerido")
     .max(200, "admin es demasiado largo"),
+});
+
+// «Crear segunda parte con pendientes» (065): el admin + los motivos elegidos (opcional: sin `motivos`
+// la base usa los de por defecto). Lista cerrada; un arreglo vacío no se acepta (no habría qué copiar).
+const motivosReprogramarSchema = z
+  .array(z.enum(MOTIVOS_REPROGRAMABLES, { errorMap: () => ({ message: "motivo no válido" }) }))
+  .min(1, "motivos debe tener al menos un motivo")
+  .max(MOTIVOS_REPROGRAMABLES.length, "motivos tiene demasiados elementos");
+
+const reprogramarSchema = colaForzarCierreSchema.extend({
+  motivos: motivosReprogramarSchema.optional(),
 });
 
 // Esquema para cambio de estado
@@ -571,8 +583,32 @@ function itemParam(req, res, next) {
   next();
 }
 
+/**
+ * Middleware del GET de la vista previa de «segunda parte con pendientes»: `?motivos=a,b` (opcional).
+ * Deja la lista validada en `req.motivosReprogramar` (undefined = los de por defecto). 400 si algún
+ * motivo no está en la lista cerrada.
+ */
+function motivosReprogramarQuery(req, res, next) {
+  const crudo = req.query?.motivos;
+  if (crudo === undefined) return next();
+  const lista = (Array.isArray(crudo) ? crudo : String(crudo).split(","))
+    .map((m) => String(m).trim())
+    .filter(Boolean);
+  const r = motivosReprogramarSchema.safeParse(lista);
+  if (!r.success) {
+    return res.status(400).json({
+      ok: false,
+      error: "Error de validación",
+      detalles: r.error.issues.map((i) => ({ campo: "motivos", mensaje: i.message })),
+    });
+  }
+  req.motivosReprogramar = [...new Set(r.data)];
+  next();
+}
+
 export const validators = {
   idParam,
+  motivosReprogramarQuery,
   parteParam,
   itemParam,
   ubicacionItem: validate(ubicacionItemSchema),
@@ -583,6 +619,8 @@ export const validators = {
   colaForzarCierre: validate(colaForzarCierreSchema),
   // Cerrar parte / cerrar grupo / continuación: solo identifican al admin.
   colaAdmin: validate(colaForzarCierreSchema),
+  // «Reprogramar» / segunda parte con pendientes (065): admin + motivos opcionales.
+  reprogramar: validate(reprogramarSchema),
   cargarCamion: validate(cargarCamionSchema),
   vehiculo: validate(vehiculoSchema),
   conductor: validate(conductorSchema),

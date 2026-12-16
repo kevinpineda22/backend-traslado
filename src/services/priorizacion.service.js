@@ -1460,9 +1460,9 @@ async function parteEnGrupo(grupoId, parteId) {
  *   `renglones`: los que tendría la parte nueva (tras fusionar iguales); `ya_en_destino`: el producto ya
  *   está en una parte viva del grupo destino (posible duplicado)
  */
-export async function previsualizarReprogramarParte(grupoId, parteId) {
+export async function previsualizarReprogramarParte(grupoId, parteId, { motivos } = {}) {
   await parteEnGrupo(grupoId, parteId);
-  return ColaModel.conteoReprogramarParte({ parteId });
+  return ColaModel.conteoReprogramarParte({ parteId, motivos });
 }
 
 /**
@@ -1482,10 +1482,10 @@ export async function previsualizarReprogramarParte(grupoId, parteId) {
  *   grupo_origen_id: string, mismo_grupo: boolean, grupo_reabierto: boolean, parte_origen_id: string,
  *   parte_origen_num_bd: number|null, renglones: number, renglones_origen: number}>}
  */
-export async function reprogramarParte(grupoId, parteId, { admin } = {}) {
+export async function reprogramarParte(grupoId, parteId, { admin, motivos } = {}) {
   await parteEnGrupo(grupoId, parteId);
   const adminId = nombreAdmin(admin);
-  const r = await ColaModel.reprogramarParte({ parteId, admin: adminId });
+  const r = await ColaModel.reprogramarParte({ parteId, admin: adminId, motivos });
   return {
     despacho_id: r.despacho_id,
     parte_num_bd: Number(r.parte_num_bd) || null,

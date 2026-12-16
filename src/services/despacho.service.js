@@ -1659,22 +1659,28 @@ export async function cerrarDespachoSuelto(id, { admin } = {}) {
   };
 }
 
-/** Vista previa de «Crear traslado con lo no recolectado» de un despacho suelto. Solo lectura. */
-export async function previsualizarReprogramarDespacho(id) {
-  return ColaModel.conteoReprogramarDespacho({ despachoId: id });
+/**
+ * Vista previa de «Crear segunda parte con pendientes» de un despacho suelto. Solo lectura.
+ * `motivos` (opcional) = los motivos a calcular; sin él, los de por defecto (surtido parcial y cerrado sin
+ * recolectar). Con la 065 la respuesta trae además `por_motivo`, `elegibles_total`, `motivos_seleccionados`
+ * y `motivos_por_defecto`; con una base sin la 065 solo los campos de la 060.
+ */
+export async function previsualizarReprogramarDespacho(id, { motivos } = {}) {
+  return ColaModel.conteoReprogramarDespacho({ despachoId: id, motivos });
 }
 
 /**
- * Admin: crea UN despacho suelto nuevo (Creado, sin dueño) con una copia de lo «cerrado sin recolectar»
- * aún no reprogramado de este. Idempotente: sin elegibles (p. ej. un segundo clic) responde
+ * Admin: crea UN despacho suelto nuevo (Creado, sin dueño) con una copia de lo pendiente de este: renglones
+ * con motivo elegido (por defecto surtido parcial y cerrado sin recolectar; 065), con la cantidad pedida
+ * (despachado 0) o el remanente (despachado parcial). Idempotente: sin elegibles (p. ej. un segundo clic) responde
  * 409 NADA_QUE_REPROGRAMAR sin escribir.
  *
  * @returns {Promise<{despacho_id: string, despacho_origen_id: string, parte_num_bd: number|null,
  *   renglones: number, renglones_origen: number}>}
  */
-export async function reprogramarDespachoSuelto(id, { admin } = {}) {
+export async function reprogramarDespachoSuelto(id, { admin, motivos } = {}) {
   const nombre = nombreAdminDespacho(admin);
-  const r = await ColaModel.reprogramarDespacho({ despachoId: id, admin: nombre });
+  const r = await ColaModel.reprogramarDespacho({ despachoId: id, admin: nombre, motivos });
   return {
     despacho_id: r.despacho_id,
     despacho_origen_id: r.despacho_origen_id,

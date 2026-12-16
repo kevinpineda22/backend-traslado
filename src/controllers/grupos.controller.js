@@ -184,13 +184,15 @@ export async function reactivarParteCerrada(req, res, next) {
 }
 
 /**
- * GET /api/grupos/:id/partes/:parteId/reprogramar
+ * GET /api/grupos/:id/partes/:parteId/reprogramar[?motivos=a,b]
  * Vista previa de «Reprogramar parte» (solo lectura): renglones elegibles, muestra (con `ya_en_destino`)
  * y datos del grupo destino. 409 PRIORIZACION_INACTIVA, 404 PARTE_NO_EXISTE, 503 COLA_NO_DISPONIBLE.
  */
 export async function previsualizarReprogramarParte(req, res, next) {
   try {
-    const data = await PriorizacionService.previsualizarReprogramarParte(req.params.id, req.params.parteId);
+    const data = await PriorizacionService.previsualizarReprogramarParte(req.params.id, req.params.parteId, {
+      motivos: req.motivosReprogramar,
+    });
     res.json({ ok: true, data });
   } catch (error) {
     next(error);
@@ -198,8 +200,8 @@ export async function previsualizarReprogramarParte(req, res, next) {
 }
 
 /**
- * POST /api/grupos/:id/partes/:parteId/reprogramar   body { admin }
- * Crea UNA parte nueva con una copia de lo «cerrado sin recolectar» pendiente de la parte, en el grupo
+ * POST /api/grupos/:id/partes/:parteId/reprogramar   body { admin, motivos? }
+ * Crea UNA parte nueva con una copia de lo pendiente de la parte (motivos elegidos; 065), en el grupo
  * abierto de la ruta (o reabriendo el origen). { despacho_id, parte_num_bd, grupo_destino_id, grupo_origen_id,
  * mismo_grupo, grupo_reabierto, parte_origen_id, parte_origen_num_bd, renglones, renglones_origen }.
  * 409 NADA_QUE_REPROGRAMAR (también un segundo clic) | GRUPO_REABRIR_CONFLICTO.
@@ -208,6 +210,7 @@ export async function reprogramarParte(req, res, next) {
   try {
     const data = await PriorizacionService.reprogramarParte(req.params.id, req.params.parteId, {
       admin: req.body.admin,
+      motivos: req.body.motivos,
     });
     res.json({ ok: true, data });
   } catch (error) {

@@ -63,13 +63,14 @@ router.get(
   "/:id/partes/:parteId/reprogramar",
   validators.idParam,
   validators.parteParam,
+  validators.motivosReprogramarQuery,
   GruposController.previsualizarReprogramarParte,
 );
 router.post(
   "/:id/partes/:parteId/reprogramar",
   validators.idParam,
   validators.parteParam,
-  validators.colaAdmin,
+  validators.reprogramar,
   GruposController.reprogramarParte,
 );
 

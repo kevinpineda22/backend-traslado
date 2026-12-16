@@ -114,11 +114,12 @@ test("rutas: GET público de lectura y POST solo admin, cada una con idParam; de
   ]);
   assert.deepEqual(buscar("get", "/:id/reprogramar")?.pasos, [
     validators.idParam,
+    validators.motivosReprogramarQuery,
     Controller.previsualizarReprogramarDespacho,
   ]);
   assert.deepEqual(buscar("post", "/:id/reprogramar")?.pasos, [
     validators.idParam,
-    validators.colaAdmin,
+    validators.reprogramar,
     Controller.reprogramarDespachoSuelto,
   ]);
   // "/:id" (un solo segmento) no puede tapar estas rutas de dos segmentos, pero se verifica igual el orden
@@ -182,4 +183,41 @@ test("un error del servicio se delega a next con su status y codigo (sin cuerpo)
     assert.equal(s.error.codigo, codigo);
     assert.equal(s.body, undefined);
   }
+});
+
+test("065: GET/POST reprogramar mandan p_motivos solo si el admin eligio motivos", async () => {
+  await correr(Controller.previsualizarReprogramarDespacho, { params: { id: ID } });
+  await correr(Controller.reprogramarDespachoSuelto, { params: { id: ID }, body: { admin: "adm@x.com" } });
+  const sin = bd.log.filter((l) => l.rpc);
+  assert.deepEqual(sin[0].args, { p_despacho: ID });
+  assert.deepEqual(sin[1].args, { p_despacho: ID, p_admin: "adm@x.com" });
+
+  bd.log.length = 0;
+  await correr(Controller.previsualizarReprogramarDespacho, { params: { id: ID }, motivosReprogramar: ["en_custodia"] });
+  await correr(Controller.reprogramarDespachoSuelto, {
+    params: { id: ID },
+    body: { admin: "adm@x.com", motivos: ["surtido_parcial", "inventario_inflado"] },
+  });
+  const con = bd.log.filter((l) => l.rpc);
+  assert.deepEqual(con[0].args, { p_despacho: ID, p_motivos: ["en_custodia"] });
+  assert.deepEqual(con[1].args, { p_despacho: ID, p_admin: "adm@x.com", p_motivos: ["surtido_parcial", "inventario_inflado"] });
+});
+
+test("065: el desglose por motivo de la base llega intacto al front y MOTIVOS_INVALIDOS es un 400", async () => {
+  const desglose = [
+    { motivo: "surtido_parcial", renglones: 69, por_defecto: true, seleccionado: true },
+    { motivo: "inventario_inflado", renglones: 4, por_defecto: false, seleccionado: false },
+  ];
+  bd.rpcs.traslados_reprogramar_despacho_conteo = async () => ({
+    data: { despacho_id: ID, renglones_origen: 69, renglones: 69, muestra: [], elegibles_total: 73, por_motivo: desglose },
+    error: null,
+  });
+  const s = await correr(Controller.previsualizarReprogramarDespacho, { params: { id: ID } });
+  assert.deepEqual(s.body.data.por_motivo, desglose);
+  assert.equal(s.body.data.elegibles_total, 73);
+
+  bd.rpcs.traslados_reprogramar_despacho = async () => ({ data: null, error: { message: "TRASLADOS_MOTIVOS_INVALIDOS" } });
+  const e = await correr(Controller.reprogramarDespachoSuelto, { params: { id: ID }, body: { admin: "a" } });
+  assert.equal(e.error.statusCode, 400);
+  assert.equal(e.error.codigo, "MOTIVOS_INVALIDOS");
 });

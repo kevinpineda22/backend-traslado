@@ -89,6 +89,12 @@ export const ERRORES_COLA = {
     "GRUPO_REABRIR_CONFLICTO",
   ],
   TRASLADOS_PARTE_SIN_GRUPO: [409, "La parte no pertenece a un grupo de publicación.", "PARTE_SIN_GRUPO"],
+  // 065 (segunda parte con pendientes): motivos fuera de la lista cerrada o arreglo vacío.
+  TRASLADOS_MOTIVOS_INVALIDOS: [
+    400,
+    "Los motivos elegidos no son válidos. Seleccione al menos un motivo de la lista.",
+    "MOTIVOS_INVALIDOS",
+  ],
   // 060 (cerrar / crear traslado con lo no recolectado de un despacho SUELTO).
   TRASLADOS_DESPACHO_REQUERIDO: [400, "Falta el despacho.", "DESPACHO_REQUERIDO"],
   TRASLADOS_DESPACHO_NO_EXISTE: [404, "El despacho no existe.", "DESPACHO_NO_EXISTE"],
@@ -170,6 +176,14 @@ function traducirError(nombre, error, migracion = "047") {
   }
   // Desconocido: Error plano (500). El detalle va al log del errorHandler, no al cliente.
   return new Error(`Error en ${nombre}: ${mensaje}`);
+}
+
+/**
+ * Argumento opcional `p_motivos` (065). Sin motivos explícitos NO se manda: la base usa los de por
+ * defecto y el backend sigue siendo compatible con una base que solo tenga la 059 / 060.
+ */
+function argMotivos(motivos) {
+  return Array.isArray(motivos) ? { p_motivos: motivos } : {};
 }
 
 /**
@@ -335,10 +349,12 @@ export function reactivarParteCerrada({ grupoId, parteId, admin }) {
  *   grupo_destino_id: string, mismo_grupo: boolean, reabre_grupo: boolean, renglones_origen: number,
  *   renglones: number, duplicados_en_destino: number, muestra: object[]}>}
  */
-export function conteoReprogramarParte({ parteId }) {
+export function conteoReprogramarParte({ parteId, motivos } = {}) {
   return llamarRpc(
     "traslados_reprogramar_parte_conteo",
-    { p_parte: parteId },
+    // `p_motivos` solo viaja si el admin eligió motivos: sin él se usa la firma de siempre (la 059 sola
+    // sigue funcionando) y la base aplica los motivos por defecto (065).
+    { p_parte: parteId, ...argMotivos(motivos) },
     {
       migracion: "059",
       validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.parte_id),
@@ -356,10 +372,10 @@ export function conteoReprogramarParte({ parteId }) {
  *   mismo_grupo: boolean, grupo_reabierto: boolean, parte_origen_id: string, parte_origen_num_bd: number|null,
  *   renglones: number, renglones_origen: number}>}
  */
-export function reprogramarParte({ parteId, admin }) {
+export function reprogramarParte({ parteId, admin, motivos } = {}) {
   return llamarRpc(
     "traslados_reprogramar_parte",
-    { p_parte: parteId, p_admin: admin },
+    { p_parte: parteId, p_admin: admin, ...argMotivos(motivos) },
     {
       migracion: "059",
       validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),
@@ -409,10 +425,10 @@ export function cerrarDespacho({ despachoId, admin }) {
  * @returns {Promise<{despacho_id: string, despacho_origen_id: string, estado: string, flujo: string,
  *   origen: string, destino: string, renglones_origen: number, renglones: number, muestra: object[]}>}
  */
-export function conteoReprogramarDespacho({ despachoId }) {
+export function conteoReprogramarDespacho({ despachoId, motivos } = {}) {
   return llamarRpc(
     "traslados_reprogramar_despacho_conteo",
-    { p_despacho: despachoId },
+    { p_despacho: despachoId, ...argMotivos(motivos) },
     {
       migracion: "060",
       validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),
@@ -428,10 +444,10 @@ export function conteoReprogramarDespacho({ despachoId }) {
  * @returns {Promise<{despacho_id: string, despacho_origen_id: string, parte_num_bd: number, renglones: number,
  *   renglones_origen: number}>}
  */
-export function reprogramarDespacho({ despachoId, admin }) {
+export function reprogramarDespacho({ despachoId, admin, motivos } = {}) {
   return llamarRpc(
     "traslados_reprogramar_despacho",
-    { p_despacho: despachoId, p_admin: admin },
+    { p_despacho: despachoId, p_admin: admin, ...argMotivos(motivos) },
     {
       migracion: "060",
       validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && Boolean(d.despacho_id),

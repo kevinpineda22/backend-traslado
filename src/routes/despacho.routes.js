@@ -61,11 +61,16 @@ router.post(
   validators.colaAdmin,
   DespachoController.cerrarTrasladoSuelto,
 );
-router.get("/:id/reprogramar", validators.idParam, DespachoController.previsualizarReprogramarDespacho);
+router.get(
+  "/:id/reprogramar",
+  validators.idParam,
+  validators.motivosReprogramarQuery,
+  DespachoController.previsualizarReprogramarDespacho,
+);
 router.post(
   "/:id/reprogramar",
   validators.idParam,
-  validators.colaAdmin,
+  validators.reprogramar,
   DespachoController.reprogramarDespachoSuelto,
 );
 
