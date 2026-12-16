@@ -180,6 +180,8 @@ function armarParte(d, parteNum) {
     id: d.id,
     parte_num: parteNum,
     estado: d.estado,
+    // Parte congelada (p. ej. «Cerrar traslado»): sigue en En_recoleccion pero ya no se cuenta.
+    inactivo: d.inactivo === true,
     siesa: {
       estado: d.siesa_estado ?? null,
       error: d.siesa_error ?? null,

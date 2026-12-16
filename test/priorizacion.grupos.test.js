@@ -636,6 +636,19 @@ test("S1/S2: el grupo expone cada parte con estado, avance y SIESA propios (aisl
   assert.deepEqual(v.resumen, { partes: 3, total: 6, hechos: 5 });
 });
 
+test("cada parte expone `inactivo`: una parte congelada por «Cerrar traslado» se distingue de una viva", async () => {
+  const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
+  parte("c1", g.id, { estado: "En_recoleccion", inactivo: true, publicado_at: "2026-11-30T08:00:00.000Z" });
+  parte("c2", g.id, { estado: "En_recoleccion", inactivo: false, publicado_at: "2026-11-30T09:00:00.000Z" });
+  parte("c3", g.id, { estado: "En_recoleccion", publicado_at: "2026-11-30T10:00:00.000Z" });
+
+  const v = await GruposService.obtenerGrupo(g.id, { usuario: "ana@x.com" });
+  assert.deepEqual(
+    v.partes.map((p) => p.inactivo),
+    [true, false, false],
+  );
+});
+
 test("la vista del grupo no lista partes que volvieron a Borrador", async () => {
   const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
   parte("p1", g.id);
