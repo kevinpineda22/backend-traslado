@@ -261,6 +261,59 @@ export async function listarGrupos(destino) {
 }
 
 /**
+ * Vista de productos del traslado completo (`?productos=1`, solo lectura).
+ *
+ * `partes`: TODAS las partes publicadas del grupo (vivas, terminadas o congeladas), por `parte_num`,
+ * con el mismo número que la vista agrupada. Los despachos vueltos a Borrador no son partes.
+ * `items`: cada renglón de cada parte, paginado y en orden estable. `truncado` queda en false:
+ * se lee todo, nunca se corta en silencio.
+ *
+ * @param {string} grupoId
+ * @param {{id: string, parte_num: number}[]} partesNumeradas partes ya numeradas por `partesOrdenadas`
+ */
+async function productosDelGrupo(grupoId, partesNumeradas) {
+  const numPorId = new Map(partesNumeradas.map((p) => [p.id, p.parte_num]));
+  const cabeceras = await GrupoModel.cabecerasDePartes(grupoId);
+  const partes = cabeceras
+    .filter((d) => numPorId.has(d.id))
+    .map((d) => ({
+      id: d.id,
+      parte_num: numPorId.get(d.id),
+      estado: d.estado,
+      inactivo: d.inactivo === true,
+      despachador_id: d.despachador_id ?? null,
+      siesa_estado: d.siesa_estado ?? null,
+      siesa_docto: d.siesa_docto ?? null,
+      created_at: d.created_at ?? null,
+      updated_at: d.updated_at ?? null,
+    }))
+    .sort((a, b) => a.parte_num - b.parte_num);
+
+  const filas = await GrupoModel.itemsDePartes(partes.map((p) => p.id));
+  const items = filas
+    .map((it) => ({
+      id: it.id,
+      despacho_id: it.despacho_id,
+      parte_num: numPorId.get(it.despacho_id),
+      codigo_item: it.codigo_item,
+      descripcion: it.descripcion ?? null,
+      unidad_medida: it.unidad_medida ?? null,
+      factor: it.factor ?? null,
+      clase: it.clase ?? null,
+      cantidad_admin: it.cantidad_admin ?? null,
+      cantidad_despachador: it.cantidad_despachador ?? null,
+      cantidad_auditor: it.cantidad_auditor ?? null,
+      motivo: it.motivo ?? null,
+      agotado: it.agotado === true,
+      recolectado_por: it.recolectado_por ?? null,
+      asignado_a: it.asignado_a ?? null,
+      reprogramado_en: it.reprogramado_en ?? null,
+    }))
+    .sort((a, b) => a.parte_num - b.parte_num);
+  return { partes, items, truncado: false };
+}
+
+/**
  * Vista agrupada de un grupo: un solo traslado con el avance y el estado SIESA de cada parte.
  *
  * Con `usuario` (`?usuario=`) agrega la vista de su cola (S4b): `items` (SOLO los renglones
@@ -269,8 +322,9 @@ export async function listarGrupos(destino) {
  * Con `resolucion` (admin) cada parte trae además `resolucion` (ver `resolucionDePartes`).
  * Con `sesiones` (admin) la vista trae `sesiones` (por despachador, todo el grupo) y cada parte
  * la suya: [{usuario, estado, asignados, contados, pendientes, actualizado_at}].
+ * Con `productos` suma `productos` ({partes, items, truncado}): ver `productosDelGrupo`.
  */
-export async function obtenerGrupo(id, { usuario, resolucion = false, sesiones = false } = {}) {
+export async function obtenerGrupo(id, { usuario, resolucion = false, sesiones = false, productos = false } = {}) {
   const grupo = await GrupoModel.findById(id);
   if (!grupo) throw createError(404, "Grupo no encontrado");
   // Con la bandera apagada los despachos del grupo son despachos normales: el grupo no
@@ -291,6 +345,8 @@ export async function obtenerGrupo(id, { usuario, resolucion = false, sesiones =
   if (lectura?.sesiones) partes = partes.map((p) => ({ ...p, sesiones: lectura.sesiones.porParte.get(p.id) ?? [] }));
   const vista = { grupo, partes, resumen: resumenDe(partes) };
   if (lectura?.sesiones) vista.sesiones = lectura.sesiones.grupo;
+  // Opt-in (`?productos=1`): sin la bandera no se hace ninguna consulta de más.
+  if (productos) vista.productos = await productosDelGrupo(id, partes);
   const nombre = typeof usuario === "string" ? usuario.trim() : "";
   if (!nombre) return vista;
   return { ...vista, ...(await Priorizacion.vistaUsuario(ctx, id, despachos, nombre, { filas: lectura?.filas })) };

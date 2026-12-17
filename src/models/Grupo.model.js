@@ -1,4 +1,5 @@
 import { supabase } from "../config/supabase.js";
+import { leerPorIds } from "../services/lecturaPaginada.js";
 
 /* =============================================
    Grupos de publicación de Llano (migración 046).
@@ -111,4 +112,45 @@ export async function partesDe(grupoIds) {
     .in("grupo_id", grupoIds);
   if (error) throw new Error(`Error al leer las partes del grupo: ${error.message}`);
   return data || [];
+}
+
+/**
+ * Cabeceras de las partes de un grupo con las columnas extra que pide la vista de productos
+ * (`?productos=1`): despachador y fechas. Va aparte de `partesDe` a propósito: esa consulta
+ * la usan muchos flujos y no debe cambiar. Trae TODAS las partes, vivas o congeladas.
+ */
+export async function cabecerasDePartes(grupoId) {
+  const { data, error } = await supabase
+    .from("traslados_despachos")
+    .select("id, estado, inactivo, despachador_id, siesa_estado, siesa_docto, created_at, updated_at")
+    .eq("grupo_id", grupoId);
+  if (error) throw new Error(`Error al leer las cabeceras de las partes: ${error.message}`);
+  return data || [];
+}
+
+/**
+ * Todos los renglones de las partes indicadas, PAGINADOS con orden estable (despacho_id, id).
+ * Supabase corta en 1000 filas sin avisar; un grupo de Llano las supera. Los ids se parten en
+ * bloques y las páginas se leen con `leerPorIds`, igual que el resumen de la lista de despachos.
+ */
+export async function itemsDePartes(despachoIds) {
+  const filas = await leerPorIds(despachoIds, async (bloque, desde, hasta) => {
+    const { data, error } = await supabase
+      .from("traslados_items")
+      .select(
+        "id, despacho_id, codigo_item, descripcion, unidad_medida, factor, clase, " +
+          "cantidad_admin, cantidad_despachador, cantidad_auditor, motivo, agotado, " +
+          "recolectado_por, asignado_a, reprogramado_en",
+      )
+      .in("despacho_id", bloque)
+      .order("despacho_id", { ascending: true })
+      .order("id", { ascending: true })
+      .range(desde, hasta);
+    if (error) throw new Error(`Error al leer los renglones del grupo: ${error.message}`);
+    return data;
+  });
+  // Los bloques se leen en paralelo: se reordena el total para que la salida sea determinista.
+  return filas.sort(
+    (a, b) => String(a.despacho_id).localeCompare(String(b.despacho_id)) || String(a.id).localeCompare(String(b.id)),
+  );
 }

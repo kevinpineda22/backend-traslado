@@ -25,6 +25,7 @@ export async function listar(req, res, next) {
  * `resolucion=1` (admin) suma a cada parte viva su `resolucion`: esperando / bloqueada por
  * usuario X / resuelta con cierre pendiente (y el motivo si el cierre automático falló).
  * `sesiones=1` (admin) suma `sesiones` (por despachador) al grupo y a cada parte.
+ * `productos=1` suma `productos`: { partes (todas), items (todos los renglones, paginados), truncado }.
  * 404 si no existe o la bandera está apagada.
  */
 export async function obtener(req, res, next) {
@@ -32,7 +33,13 @@ export async function obtener(req, res, next) {
     const usuario = req.query.usuario ? String(req.query.usuario) : undefined;
     const resolucion = ["1", "true"].includes(String(req.query.resolucion ?? ""));
     const sesiones = ["1", "true"].includes(String(req.query.sesiones ?? ""));
-    const data = await GruposService.obtenerGrupo(req.params.id, { usuario, resolucion, ...(sesiones ? { sesiones } : {}) });
+    const productos = ["1", "true"].includes(String(req.query.productos ?? ""));
+    const data = await GruposService.obtenerGrupo(req.params.id, {
+      usuario,
+      resolucion,
+      ...(sesiones ? { sesiones } : {}),
+      ...(productos ? { productos } : {}),
+    });
     res.json({ ok: true, data });
   } catch (error) {
     next(error);

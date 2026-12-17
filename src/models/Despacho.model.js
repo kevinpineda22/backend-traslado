@@ -1521,6 +1521,8 @@ const COLUMNAS_LISTA = [
   // Traslado por partes (sql/032): el badge "Parte N" sale de acá.
   "parte_de",
   "parte_num",
+  // Grupo de publicación (046): el Monitor agrupa las partes de un mismo traslado por acá.
+  "grupo_id",
 ].join(", ");
 
 export async function findAllWithResumen(filters = {}) {
