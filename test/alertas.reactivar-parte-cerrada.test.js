@@ -16,6 +16,7 @@ const GRUPO = "c0000000-0000-4000-8000-000000000001";
 let marca;
 let llamadas;
 let rpcFalla;
+let estancados;
 let Alertas;
 let Controller;
 
@@ -30,11 +31,12 @@ before(async () => {
       llamadas.push(["marca", id]);
       return marca;
     },
-    setActivo: async (id, activo, motivo) => {
-      llamadas.push(["setActivo", id, activo, motivo ?? null]);
+    setActivo: async (id, activo, motivo, opts) => {
+      llamadas.push(["setActivo", id, activo, motivo ?? null, opts?.por ?? null]);
       return { id, inactivo: !activo };
     },
     findAllWithResumen: async () => [],
+    findEstancados: async () => estancados,
   });
   mockModulo("../src/models/Cola.model.js", {
     reactivarParteCerrada: async (args) => {
@@ -43,7 +45,9 @@ before(async () => {
       return { parte_id: args.parteId, estado: "En_recoleccion", inactivo: false, devueltos_a_cola: 4, despacho: { id: args.parteId, inactivo: false } };
     },
   });
-  mockModulo("../src/models/Config.model.js", { obtenerAlertas: async () => ({}), guardarAlertas: async () => ({}) });
+  mockModulo("../src/models/Config.model.js", { obtenerAlertas: async () => ({
+    recoleccion: { activa: false }, auditoria: { activa: false }, inactivar: { activa: true, horas: 8 },
+  }), guardarAlertas: async () => ({}) });
   mockModulo("../src/services/lock.service.js", { tomarLock: async () => true, liberarLock: async () => {} });
   mockModulo("../src/services/email.service.js", { emailConfigurado: () => false, sendEmail: async () => ({}) });
   mockModulo("../src/services/notificacionesTraslado.service.js", {
@@ -58,6 +62,7 @@ beforeEach(() => {
   llamadas = [];
   rpcFalla = null;
   marca = null;
+  estancados = [];
 });
 
 test("parte congelada por cerrar traslado: NO limpia solo `inactivo`, delega en la reactivación atómica", async () => {
@@ -94,16 +99,82 @@ test("cualquier otro traslado inactivo se reactiva como siempre (setActivo)", as
     marca = m;
     await Alertas.reactivar(D, { admin: "adm" });
     assert.deepEqual(llamadas.map((l) => l[0]), ["marca", "setActivo"]);
-    assert.deepEqual(llamadas[1], ["setActivo", D, true, null]);
+    assert.deepEqual(llamadas[1], ["setActivo", D, true, null, "adm"]); // reactivado_por (066)
   }
 });
 
-test("el controlador pasa `admin` del body a la reactivación; inactivar no cambia", async () => {
+function resFalso() {
+  return {
+    code: 200,
+    json(b) { this.body = b; return this; },
+    status(c) { this.code = c; return this; },
+  };
+}
+
+test("el controlador pasa `admin` del body a la reactivación", async () => {
   marca = null;
-  const res = { json(b) { this.body = b; return this; }, status() { return this; } };
+  const res = resFalso();
   await Controller.cambiarActividad({ params: { id: D }, body: { activo: true, admin: "adm@x.com" } }, res, () => {});
   assert.equal(res.body.ok, true);
-  llamadas = [];
-  await Controller.cambiarActividad({ params: { id: D }, body: { activo: false, motivo: "x" } }, res, () => {});
-  assert.deepEqual(llamadas, [["setActivo", D, false, "x"]]);
+  assert.deepEqual(llamadas, [["marca", D], ["setActivo", D, true, null, "adm@x.com"]]);
+});
+
+test("reactivar sin admin deja «monitor» como reactivado_por", async () => {
+  marca = null;
+  await Alertas.reactivar(D);
+  assert.deepEqual(llamadas[1], ["setActivo", D, true, null, "monitor"]);
+});
+
+test("inactivar a mano guarda motivo y admin recortados (inactivado_por)", async () => {
+  const res = resFalso();
+  await Controller.cambiarActividad(
+    { params: { id: D }, body: { activo: false, motivo: "  duplicado  ", admin: " adm@x.com " } }, res, () => {});
+  assert.equal(res.body.ok, true);
+  assert.deepEqual(llamadas, [["setActivo", D, false, "duplicado", "adm@x.com"]]);
+});
+
+test("inactivar sin motivo (vacío o solo espacios) responde 400 MOTIVO_REQUERIDO y no toca la base", async () => {
+  for (const motivo of [undefined, null, "", "   "]) {
+    const res = resFalso();
+    await Controller.cambiarActividad({ params: { id: D }, body: { activo: false, motivo, admin: "adm" } }, res, () => {});
+    assert.equal(res.code, 400);
+    assert.equal(res.body.codigo, "MOTIVO_REQUERIDO");
+  }
+  assert.deepEqual(llamadas, []);
+});
+
+test("motivo o admin que no son string (número, objeto, arreglo) se rechazan, no se coaccionan", async () => {
+  for (const [motivo, admin, codigo] of [
+    [123, "adm", "MOTIVO_REQUERIDO"],
+    [{ x: 1 }, "adm", "MOTIVO_REQUERIDO"],
+    [["a"], "adm", "MOTIVO_REQUERIDO"],
+    ["x", 42, "ADMIN_REQUERIDO"],
+    ["x", { a: 1 }, "ADMIN_REQUERIDO"],
+    ["x", ["adm"], "ADMIN_REQUERIDO"],
+  ]) {
+    const res = resFalso();
+    await Controller.cambiarActividad({ params: { id: D }, body: { activo: false, motivo, admin } }, res, () => {});
+    assert.equal(res.code, 400);
+    assert.equal(res.body.codigo, codigo);
+  }
+  assert.deepEqual(llamadas, []);
+});
+
+test("inactivar sin admin responde 400 ADMIN_REQUERIDO y no toca la base", async () => {
+  for (const admin of [undefined, null, "", "  "]) {
+    const res = resFalso();
+    await Controller.cambiarActividad({ params: { id: D }, body: { activo: false, motivo: "x", admin } }, res, () => {});
+    assert.equal(res.code, 400);
+    assert.equal(res.body.codigo, "ADMIN_REQUERIDO");
+  }
+  assert.deepEqual(llamadas, []);
+});
+
+test("el barrido automático inactiva con inactivado_por = «sistema (barrido automático)»", async () => {
+  estancados = [{ id: D, estado: "Creado", disponible_at: new Date(Date.now() - 10 * 3600e3).toISOString() }];
+  await Alertas.barrerAlertas();
+  const l = llamadas.find((x) => x[0] === "setActivo");
+  assert.equal(l[2], false);
+  assert.match(l[3], /^Inactivado automáticamente/);
+  assert.equal(l[4], "sistema (barrido automático)");
 });

@@ -88,8 +88,10 @@ export async function listarInactivos(_req, res, next) {
 /**
  * PATCH /api/alertas/:id/activo
  * Body: { activo: boolean, motivo?: string, admin?: string }
- * Reactiva (vuelve a los paneles con el reloj en cero) o inactiva a mano. `admin` (opcional) queda
- * como quien reactivó una parte congelada por «Cerrar traslado».
+ * Reactiva (vuelve a los paneles con el reloj en cero) o inactiva a mano.
+ *  - activo=false: `motivo` y `admin` OBLIGATORIOS (400 MOTIVO_REQUERIDO / ADMIN_REQUERIDO). `admin`
+ *    queda en `inactivado_por` (066).
+ *  - activo=true: `admin` opcional; queda en `reactivado_por` (por defecto «monitor»).
  */
 export async function cambiarActividad(req, res, next) {
   try {
@@ -97,9 +99,30 @@ export async function cambiarActividad(req, res, next) {
     if (typeof activo !== "boolean") {
       return res.status(400).json({ ok: false, error: "Se esperaba { activo: boolean }" });
     }
+    // Inactivar esconde el traslado de despachadores y recibidores: queda registrado QUIÉN y POR QUÉ.
+    // Ambos son obligatorios (el frontend los envía junto; orden de despliegue en sql/066: migración, frontend, backend).
+    // Solo strings: un número, objeto o arreglo en el body no se coacciona a texto.
+    const motivoLimpio = typeof motivo === "string" ? motivo.trim() : "";
+    const adminLimpio = typeof admin === "string" ? admin.trim() : "";
+    if (!activo) {
+      if (!motivoLimpio) {
+        return res.status(400).json({
+          ok: false,
+          error: "Indica el motivo para inactivar el traslado.",
+          codigo: "MOTIVO_REQUERIDO",
+        });
+      }
+      if (!adminLimpio) {
+        return res.status(400).json({
+          ok: false,
+          error: "No se pudo identificar a quién inactiva el traslado.",
+          codigo: "ADMIN_REQUERIDO",
+        });
+      }
+    }
     const data = activo
       ? await AlertasService.reactivar(req.params.id, { admin })
-      : await AlertasService.inactivar(req.params.id, motivo);
+      : await AlertasService.inactivar(req.params.id, motivoLimpio, { admin: adminLimpio });
     res.json({ ok: true, data });
   } catch (error) {
     next(error);

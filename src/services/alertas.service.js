@@ -8,6 +8,9 @@ import {
   notificarSinIniciarAuditoria,
 } from "./notificacionesTraslado.service.js";
 
+/** Valor de `inactivado_por` (066) cuando inactiva el barrido automático y no una persona. */
+export const INACTIVADO_POR_BARRIDO = "sistema (barrido automático)";
+
 /* =============================================
    Barrido de alertas por inactividad
 
@@ -171,7 +174,7 @@ async function correrReglaInactivar(cfg) {
         // Solo si SIGUE donde lo vio la consulta. Entre leer y escribir alguien
         // pudo tomarlo; congelarlo ahí deja a esa persona contando sin poder
         // guardar nada.
-        { soloSiEstado: despacho.estado },
+        { soloSiEstado: despacho.estado, por: INACTIVADO_POR_BARRIDO },
       );
       if (!hecho) {
         console.log(`[alertas] ${despacho.id} se movió antes de inactivarlo: se deja como está`);
@@ -294,10 +297,13 @@ export async function reactivar(id, { admin } = {}) {
     // Misma forma que `setActivo` (la fila del traslado) + cuántos renglones volvieron a la cola.
     return { ...(r.despacho ?? {}), devueltos_a_cola: r.devueltos_a_cola };
   }
-  return DespachoModel.setActivo(id, true);
+  return DespachoModel.setActivo(id, true, null, { por: String(admin ?? "").trim() || "monitor" });
 }
 
-/** Inactiva un traslado a mano desde el panel. */
-export async function inactivar(id, motivo = "Inactivado manualmente desde el panel") {
-  return DespachoModel.setActivo(id, false, motivo);
+/**
+ * Inactiva un traslado a mano desde el panel. `admin` queda en `inactivado_por` (066); el
+ * controlador ya exige motivo y admin, acá solo se normalizan.
+ */
+export async function inactivar(id, motivo = "Inactivado manualmente desde el panel", { admin } = {}) {
+  return DespachoModel.setActivo(id, false, motivo, { por: String(admin ?? "").trim() || null });
 }

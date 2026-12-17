@@ -525,6 +525,25 @@ test("inactivar desde el barrido: si alguien lo tomó en el medio, no se congela
   assert.equal(bd.tablas.traslados_despachos[0].inactivo, false);
 });
 
+test("inactivar guarda quién (inactivado_por); reactivar lo limpia y sella reactivado_por/at (066)", async () => {
+  bd.tablas.traslados_despachos.push(despacho({ estado: "Creado" }));
+
+  await DespachoModel.setActivo(D, false, "duplicado", { por: "adm@x.com" });
+  let fila = bd.tablas.traslados_despachos[0];
+  assert.equal(fila.inactivo, true);
+  assert.equal(fila.inactivo_motivo, "duplicado");
+  assert.equal(fila.inactivado_por, "adm@x.com");
+
+  await DespachoModel.setActivo(D, true, null, { por: "otro@x.com" });
+  fila = bd.tablas.traslados_despachos[0];
+  assert.equal(fila.inactivo, false);
+  assert.equal(fila.inactivo_at, null);
+  assert.equal(fila.inactivo_motivo, null);
+  assert.equal(fila.inactivado_por, null);
+  assert.equal(fila.reactivado_por, "otro@x.com");
+  assert.ok(fila.reactivado_at);
+});
+
 test("findById de un id que no existe es null (404), no un error de base (500)", async () => {
   assert.equal(await DespachoModel.findById(D), null);
 });

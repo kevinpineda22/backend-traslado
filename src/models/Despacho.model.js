@@ -1503,6 +1503,10 @@ const COLUMNAS_LISTA = [
   "inactivo",
   "inactivo_at",
   "inactivo_motivo",
+  // Quién inactivó (066): lo muestra la lista «Inactivos» de Alertas. El detalle del Monitor
+  // lo trae de `findById` (`*`), junto con reactivado_* y cerrado_sin_recolectar_por (056), que
+  // no viajan en listas que ven despachadores y recibidores.
+  "inactivado_por",
   "recoleccion_finalizada_at",
   "auditoria_iniciada_at",
   "auditoria_abierta_at",
@@ -2145,18 +2149,24 @@ export async function descartarBorrador(id) {
  * @param {boolean} activo - true = reactivar, false = inactivar
  * @param {string} [motivo] - por qué se inactivó (queda para el panel)
  * @param {object} [opts]
+ * @param {string} [opts.por] - quién lo hace (066): al inactivar queda en `inactivado_por`; al
+ *   reactivar en `reactivado_por` (+ `reactivado_at`). Al reactivar también se limpia `inactivado_por`
+ *   (igual que inactivo_at / inactivo_motivo): el estado vigente no arrastra al responsable anterior.
  * @param {string} [opts.soloSiEstado] - inactiva SOLO si el despacho sigue en este
  *   estado y activo. Lo usa el barrido: entre que leyó "estancado en Creado" y que
  *   escribe, alguien pudo iniciar la recolección, y congelar un traslado con una
  *   persona contando la deja sin poder guardar. Si no matchea devuelve `null`.
  */
-export async function setActivo(id, activo, motivo = null, { soloSiEstado } = {}) {
+export async function setActivo(id, activo, motivo = null, { soloSiEstado, por = null } = {}) {
   const ahora = new Date().toISOString();
   const patch = activo
     ? {
         inactivo: false,
         inactivo_at: null,
         inactivo_motivo: null,
+        inactivado_por: null,
+        reactivado_por: por,
+        reactivado_at: ahora,
         disponible_at: ahora,
         alerta_recoleccion_at: null,
         alerta_auditoria_at: null,
@@ -2166,6 +2176,7 @@ export async function setActivo(id, activo, motivo = null, { soloSiEstado } = {}
         inactivo: true,
         inactivo_at: ahora,
         inactivo_motivo: motivo,
+        inactivado_por: por,
         updated_at: ahora,
       };
 
