@@ -286,6 +286,20 @@ async function productosDelGrupo(grupoId, partesNumeradas) {
       siesa_docto: d.siesa_docto ?? null,
       created_at: d.created_at ?? null,
       updated_at: d.updated_at ?? null,
+      // Hitos (solo lectura) para la línea del tiempo del traslado; null si la parte no llegó ahí.
+      recoleccion_iniciada_at: d.recoleccion_iniciada_at ?? null,
+      recoleccion_finalizada_at: d.recoleccion_finalizada_at ?? null,
+      disponible_at: d.disponible_at ?? null,
+      recepcion_iniciada_at: d.recepcion_iniciada_at ?? null,
+      auditoria_iniciada_at: d.auditoria_iniciada_at ?? null,
+      auditoria_finalizada_at: d.auditoria_finalizada_at ?? null,
+      siesa_enviado_at: d.siesa_enviado_at ?? null,
+      inactivo_at: d.inactivo_at ?? null,
+      inactivo_motivo: d.inactivo_motivo ?? null,
+      inactivado_por: d.inactivado_por ?? null,
+      reactivado_at: d.reactivado_at ?? null,
+      reactivado_por: d.reactivado_por ?? null,
+      cerrado_sin_recolectar_at: d.cerrado_sin_recolectar_at ?? null,
     }))
     .sort((a, b) => a.parte_num - b.parte_num);
 

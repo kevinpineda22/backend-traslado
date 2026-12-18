@@ -167,6 +167,20 @@ test("productos=1: trae TODAS las partes (viva, congelada, terminada) ordenadas 
     siesa_docto: "TR-1",
     created_at: "2026-11-30T08:00:00.000Z",
     updated_at: "2026-11-30T08:30:00.000Z",
+    // Hitos de la línea del tiempo: null cuando la fila no los tiene.
+    recoleccion_iniciada_at: null,
+    recoleccion_finalizada_at: null,
+    disponible_at: null,
+    recepcion_iniciada_at: null,
+    auditoria_iniciada_at: null,
+    auditoria_finalizada_at: null,
+    siesa_enviado_at: null,
+    inactivo_at: null,
+    inactivo_motivo: null,
+    inactivado_por: null,
+    reactivado_at: null,
+    reactivado_por: null,
+    cerrado_sin_recolectar_at: null,
   });
   assert.equal(v.productos.truncado, false);
   assert.deepEqual(v.productos.items.map((i) => [i.despacho_id, i.parte_num]), [
@@ -176,6 +190,35 @@ test("productos=1: trae TODAS las partes (viva, congelada, terminada) ordenadas 
   ]);
   assert.equal(v.productos.items[2].reprogramado_en, "p9");
   assert.equal(v.productos.items[0].recolectado_por, "ana@x.com");
+});
+
+test("productos=1: las partes traen sus hitos (línea del tiempo) tal como están en la base", async () => {
+  const g = await grupoAbierto();
+  parte("h1", g.id, {
+    estado: "Auditado",
+    recoleccion_iniciada_at: "2026-11-30T08:10:00.000Z",
+    recoleccion_finalizada_at: "2026-11-30T09:00:00.000Z",
+    disponible_at: "2026-11-30T09:05:00.000Z",
+    recepcion_iniciada_at: "2026-11-30T10:00:00.000Z",
+    auditoria_finalizada_at: "2026-11-30T10:40:00.000Z",
+    siesa_estado: "enviado",
+    siesa_docto: "TR-9",
+    siesa_enviado_at: "2026-11-30T09:30:00.000Z",
+    inactivo_at: "2026-11-30T11:00:00.000Z",
+    inactivo_motivo: "duplicado",
+    inactivado_por: "admin@x.com",
+    reactivado_at: "2026-11-30T12:00:00.000Z",
+    reactivado_por: "monitor",
+    cerrado_sin_recolectar_at: "2026-11-30T09:10:00.000Z",
+  });
+  item("h1", 1);
+  const [p] = (await GruposService.obtenerGrupo(g.id, { productos: true })).productos.partes;
+  assert.equal(p.recoleccion_iniciada_at, "2026-11-30T08:10:00.000Z");
+  assert.equal(p.siesa_enviado_at, "2026-11-30T09:30:00.000Z");
+  assert.equal(p.inactivado_por, "admin@x.com");
+  assert.equal(p.reactivado_por, "monitor");
+  assert.equal(p.cerrado_sin_recolectar_at, "2026-11-30T09:10:00.000Z");
+  assert.equal(p.auditoria_iniciada_at, null);
 });
 
 test("productos=1: cada renglón expone exactamente el contrato", async () => {

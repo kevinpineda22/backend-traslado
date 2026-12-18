@@ -122,7 +122,13 @@ export async function partesDe(grupoIds) {
 export async function cabecerasDePartes(grupoId) {
   const { data, error } = await supabase
     .from("traslados_despachos")
-    .select("id, estado, inactivo, despachador_id, siesa_estado, siesa_docto, created_at, updated_at")
+    .select(
+      "id, estado, inactivo, despachador_id, siesa_estado, siesa_docto, created_at, updated_at, " +
+        // Hitos de la línea del tiempo del detalle del traslado (columnas de 010, 039, 007, 013, 056 y 066).
+        "recoleccion_iniciada_at, recoleccion_finalizada_at, disponible_at, recepcion_iniciada_at, " +
+        "auditoria_iniciada_at, auditoria_finalizada_at, siesa_enviado_at, inactivo_at, inactivo_motivo, " +
+        "inactivado_por, reactivado_at, reactivado_por, cerrado_sin_recolectar_at",
+    )
     .eq("grupo_id", grupoId);
   if (error) throw new Error(`Error al leer las cabeceras de las partes: ${error.message}`);
   return data || [];
