@@ -47,6 +47,21 @@ export async function obtener(req, res, next) {
 }
 
 /**
+ * GET /api/grupos/:id/cola/preview?usuario=correo[&solo_estado=1]
+ * Vista previa de la lista que «Empezar» asignaría. SOLO LECTURA (no abre sesión ni asigna).
+ * Responde { ok, data: { modo: 'asignada' | 'cola' | 'reparto' | 'bloqueo' | 'no_disponible', ... } }.
+ * 400 sin usuario, 409 PRIORIZACION_INACTIVA, 404 grupo inexistente.
+ */
+export async function previsualizarCola(req, res, next) {
+  try {
+    const data = await PriorizacionService.previsualizarCola(req.params.id, { usuario: req.colaUsuario, soloEstado: req.colaSoloEstado === true });
+    res.json({ ok: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * POST /api/grupos/:id/cola/solicitar   body { usuario, extra? }
  * "Dame mis productos" (cupo inicial) o "+40" (`extra: true`). Asigna en orden de prioridad
  * y deja en En_recoleccion las partes tocadas. Cola vacía = 200 con 0 nuevos.

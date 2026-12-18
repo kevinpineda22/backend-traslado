@@ -84,6 +84,33 @@ const colaSolicitarSchema = z.object({
 
 const colaUsuarioSchema = z.object({ usuario: usuarioColaSchema });
 
+/** Vista previa de la cola (GET): `?usuario=` obligatorio. Deja el valor limpio en `req.colaUsuario`. */
+function colaUsuarioQuery(req, res, next) {
+  const crudo = req.query?.usuario;
+  const r = usuarioColaSchema.safeParse(Array.isArray(crudo) ? undefined : crudo);
+  if (!r.success) {
+    return res.status(400).json({
+      ok: false,
+      error: "Error de validación",
+      detalles: r.error.issues.map((i) => ({ campo: "usuario", mensaje: i.message })),
+    });
+  }
+  req.colaUsuario = r.data;
+  // `solo_estado` opcional: solo "1" o "true" lo activan; cualquier otro valor es 400.
+  const se = req.query?.solo_estado;
+  if (se === undefined) req.colaSoloEstado = false;
+  else if (se === "1" || se === "true") req.colaSoloEstado = true;
+  else if (se === "0" || se === "false") req.colaSoloEstado = false;
+  else {
+    return res.status(400).json({
+      ok: false,
+      error: "Error de validación",
+      detalles: [{ campo: "solo_estado", mensaje: "solo_estado debe ser 1, 0, true o false" }],
+    });
+  }
+  next();
+}
+
 // Etiqueta personal de ubicación (S5, 048). Zod descarta lo que no declara.
 const ubicacionItemSchema = z.object({
   usuario: usuarioColaSchema,
@@ -394,6 +421,12 @@ const priorizacionConfigSchema = z.object({
     .optional(),
   cupoInicial: z.number().positive("cupoInicial debe ser mayor a 0").optional(),
   cupoExtra: z.number().positive("cupoExtra debe ser mayor a 0").optional(),
+  // 0 = sin regla de traslado pequeño.
+  umbralTrasladoPequeno: z
+    .number()
+    .int("umbralTrasladoPequeno debe ser un entero")
+    .min(0, "umbralTrasladoPequeno no puede ser negativo")
+    .optional(),
   riesgo: z
     .object({
       veces: z.number().positive().optional(),
@@ -616,6 +649,7 @@ export const validators = {
   publicarParcial: validate(publicarParcialSchema),
   colaSolicitar: validate(colaSolicitarSchema),
   colaUsuario: validate(colaUsuarioSchema),
+  colaUsuarioQuery,
   colaForzarCierre: validate(colaForzarCierreSchema),
   // Cerrar parte / cerrar grupo / continuación: solo identifican al admin.
   colaAdmin: validate(colaForzarCierreSchema),

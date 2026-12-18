@@ -35,6 +35,7 @@ before(async () => {
   };
   mockModulo("../src/services/priorizacion.service.js", {
     solicitarCola: registrar("solicitarCola"),
+    previsualizarCola: registrar("previsualizarCola"),
     terminarLista: registrar("terminarLista"),
     liberarSesion: registrar("liberarSesion"),
     forzarCierreSesion: registrar("forzarCierreSesion"),
@@ -253,4 +254,87 @@ test("rutas: cada endpoint existe con idParam + su validador", () => {
     assert.ok(r, `${metodo} ${ruta}`);
     assert.deepEqual(r.pasos, [validators.idParam, validador, handler], ruta);
   }
+});
+
+/* ── Vista previa de la cola (067) ───────────────────────────────────────── */
+
+test("colaUsuarioQuery: ?usuario= es obligatorio (400) y queda limpio en req.colaUsuario", async () => {
+  for (const query of [{}, { usuario: "" }, { usuario: "   " }, { usuario: ["a", "b"] }, { usuario: "x".repeat(201) }]) {
+    const s = await correr(validators.colaUsuarioQuery, { query });
+    assert.equal(s.status, 400, JSON.stringify(query));
+    assert.equal(s.body.ok, false);
+    assert.equal(s.body.detalles[0].campo, "usuario");
+    assert.equal(s.siguio, false);
+  }
+  const ok = await correr(validators.colaUsuarioQuery, { query: { usuario: "  ana@x.com " } });
+  assert.equal(ok.siguio, true);
+  assert.equal(ok.req.colaUsuario, "ana@x.com");
+});
+
+test("colaUsuarioQuery: ?solo_estado= opcional (1/true/0/false); otro valor 400", async () => {
+  const caso = async (solo_estado) => correr(validators.colaUsuarioQuery, { query: { usuario: "ana", solo_estado } });
+  for (const v of ["1", "true"]) assert.equal((await caso(v)).req.colaSoloEstado, true, v);
+  for (const v of [undefined, "0", "false"]) assert.equal((await caso(v)).req.colaSoloEstado, false, String(v));
+  for (const v of ["si", "2", "", ["1", "1"]]) {
+    const s = await caso(v);
+    assert.equal(s.status, 400, JSON.stringify(v));
+    assert.equal(s.body.detalles[0].campo, "solo_estado");
+    assert.equal(s.siguio, false);
+  }
+});
+
+test("previsualizarCola: solo_estado llega al servicio como soloEstado", async () => {
+  await correr(Controller.previsualizarCola, { params: { id: GRUPO }, colaUsuario: "ana@x.com", colaSoloEstado: true });
+  assert.deepEqual(llamadas.at(-1).args, [GRUPO, { usuario: "ana@x.com", soloEstado: true }]);
+});
+
+test("previsualizarCola: pasa grupo y usuario al servicio, responde { ok, data } y NO llama a ninguna escritura", async () => {
+  const s = await correr(Controller.previsualizarCola, { params: { id: GRUPO }, colaUsuario: "ana@x.com" });
+  assert.deepEqual(llamadas, [{ nombre: "previsualizarCola", args: [GRUPO, { usuario: "ana@x.com", soloEstado: false }] }]);
+  assert.deepEqual(s.body, { ok: true, data: { hecho: "previsualizarCola" } });
+});
+
+test("previsualizarCola: un 409 PRIORIZACION_INACTIVA del servicio se delega a next con su código", async () => {
+  falla = Object.assign(new Error("inactiva"), { statusCode: 409, codigo: "PRIORIZACION_INACTIVA", expose: true });
+  const s = await correr(Controller.previsualizarCola, { params: { id: GRUPO }, colaUsuario: "ana" });
+  assert.equal(s.siguio, true);
+  assert.equal(s.error.codigo, "PRIORIZACION_INACTIVA");
+  assert.equal(s.error.statusCode, 409);
+});
+
+test("ruta GET /:id/cola/preview: idParam + colaUsuarioQuery + controlador", () => {
+  const r = router.stack
+    .filter((l) => l.route)
+    .find((l) => l.route.path === "/:id/cola/preview" && l.route.methods.get);
+  assert.ok(r, "get /:id/cola/preview");
+  assert.deepEqual(
+    r.route.stack.map((x) => x.handle),
+    [validators.idParam, validators.colaUsuarioQuery, Controller.previsualizarCola],
+  );
+});
+
+test("errorHandler: TRASLADO_PEQUENO_ASIGNADO responde 409 con codigo y duenio", async () => {
+  const { errorHandler } = await import("../src/middleware/errorHandler.js");
+  const e = Object.assign(new Error("Este traslado ya lo está haciendo otra persona."), {
+    statusCode: 409,
+    expose: true,
+    codigo: "TRASLADO_PEQUENO_ASIGNADO",
+    duenio: "ana@x.com",
+  });
+  let status;
+  let cuerpo;
+  const silencio = console.error;
+  console.error = () => {};
+  try {
+    errorHandler(e, {}, { status: (c) => ((status = c), { json: (b) => (cuerpo = b) }) }, () => {});
+  } finally {
+    console.error = silencio;
+  }
+  assert.equal(status, 409);
+  assert.deepEqual(cuerpo, {
+    ok: false,
+    error: "Este traslado ya lo está haciendo otra persona.",
+    codigo: "TRASLADO_PEQUENO_ASIGNADO",
+    duenio: "ana@x.com",
+  });
 });

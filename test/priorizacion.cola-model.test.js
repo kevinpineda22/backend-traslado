@@ -451,3 +451,177 @@ for (const [fn, rpc, excepcion, codigo, llamar] of [
     assert.equal(llamadas(rpc).length, 1);
   });
 }
+
+/* ── 067: traslado pequeño y vista previa ────────────────────────────────── */
+
+const ausente = (nombre) => ({
+  data: null,
+  error: { code: "PGRST202", message: `Could not find the function public.${nombre}(p_umbral_pequeno) in the schema cache` },
+});
+
+test("067 umbral 0 (o ausente): NO viaja p_umbral_pequeno (compatible con la firma de antes)", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({ data: { sesion: { id: "s" } }, error: null });
+  await Cola.reclamar({ grupoId: GRUPO, usuario: "ana" });
+  await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 0 });
+  for (const l of llamadas("traslados_reclamar")) assert.equal("p_umbral_pequeno" in l.args, false);
+});
+
+test("067 reclamar, reclamarExtra y repartir mandan p_umbral_pequeno cuando el umbral es > 0", async () => {
+  const ok = async () => ({ data: { sesion: { id: "s" } }, error: null });
+  bd.rpcs.traslados_reclamar = ok;
+  bd.rpcs.traslados_reclamar_extra = ok;
+  bd.rpcs.traslados_repartir = ok;
+  await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 });
+  await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 });
+  await Cola.repartir({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 });
+  assert.equal(llamadas("traslados_reclamar")[0].args.p_umbral_pequeno, 60);
+  assert.equal(llamadas("traslados_reclamar_extra")[0].args.p_umbral_pequeno, 60);
+  assert.equal(llamadas("traslados_repartir")[0].args.p_umbral_pequeno, 60);
+});
+
+test("067 sin la migración (PGRST202 con el argumento nuevo): reintenta UNA vez sin él y avisa una sola vez", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_reclamar = async (args) =>
+    "p_umbral_pequeno" in args ? ausente("traslados_reclamar") : { data: { sesion: { id: "s" }, cupo: 1 }, error: null };
+  const avisos = [];
+  const original = console.warn;
+  console.warn = (m) => avisos.push(String(m));
+  try {
+    const r1 = await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 });
+    await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 });
+    assert.equal(r1.cupo, 1);
+  } finally {
+    console.warn = original;
+  }
+  const args = llamadas("traslados_reclamar").map((l) => "p_umbral_pequeno" in l.args);
+  assert.deepEqual(args, [true, false, false], "la ausencia queda en caché: el 2.º pedido ni intenta la firma nueva");
+  const de067 = avisos.filter((m) => m.includes("067"));
+  assert.equal(de067.length, 1, "un solo aviso dentro de la ventana");
+  assert.match(de067[0], /traslados_reclamar\(p_umbral_pequeno\)/);
+});
+
+test("067 reclamarExtra y repartir con 049/053 pero sin 067: caen a la firma de antes (no a null)", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const viejo = (nombre) => async (args) =>
+    "p_umbral_pequeno" in args ? ausente(nombre) : { data: { sesion: { id: "s" }, via: nombre }, error: null };
+  bd.rpcs.traslados_reclamar_extra = viejo("traslados_reclamar_extra");
+  bd.rpcs.traslados_repartir = viejo("traslados_repartir");
+  const silencio = console.warn;
+  console.warn = () => {};
+  try {
+    assert.equal((await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "a", umbralPequeno: 60 })).via, "traslados_reclamar_extra");
+    assert.equal((await Cola.repartir({ grupoId: GRUPO, usuario: "a", umbralPequeno: 60 })).via, "traslados_repartir");
+  } finally {
+    console.warn = silencio;
+  }
+});
+
+test("067 reclamarExtra / repartir sin la 049 / 053 devuelven null aunque haya umbral (camino anterior del servicio)", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const silencio = console.warn;
+  console.warn = () => {};
+  try {
+    assert.equal(await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "a", umbralPequeno: 60 }), null);
+    assert.equal(await Cola.repartir({ grupoId: GRUPO, usuario: "a", umbralPequeno: 60 }), null);
+  } finally {
+    console.warn = silencio;
+  }
+});
+
+test("067 un error de negocio con el argumento nuevo NO se reintenta sin él", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({ data: null, error: { code: "P0001", message: "TRASLADOS_GRUPO_CERRADO" } });
+  await assert.rejects(Cola.reclamar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 }), (e) => e.codigo === "GRUPO_CERRADO");
+  assert.equal(llamadas("traslados_reclamar").length, 1);
+});
+
+test("067 TRASLADOS_PEQUENO_ASIGNADO -> 409 TRASLADO_PEQUENO_ASIGNADO con el dueño del DETAIL", async () => {
+  bd.rpcs.traslados_reclamar = async () => ({
+    data: null,
+    error: { code: "P0001", message: "TRASLADOS_PEQUENO_ASIGNADO", details: "ana@x.com" },
+  });
+  await assert.rejects(Cola.reclamar({ grupoId: GRUPO, usuario: "beto", umbralPequeno: 60 }), (e) => {
+    assert.equal(e.statusCode, 409);
+    assert.equal(e.codigo, "TRASLADO_PEQUENO_ASIGNADO");
+    assert.equal(e.expose, true);
+    assert.equal(e.duenio, "ana@x.com");
+    return true;
+  });
+  assert.equal(Cola.ERRORES_COLA.TRASLADOS_PEQUENO_ASIGNADO[0], 409);
+  // Sin DETAIL no se inventa un dueño.
+  bd.rpcs.traslados_reclamar = async () => ({ data: null, error: { code: "P0001", message: "TRASLADOS_PEQUENO_ASIGNADO" } });
+  await assert.rejects(Cola.reclamar({ grupoId: GRUPO, usuario: "beto" }), (e) => e.codigo === "TRASLADO_PEQUENO_ASIGNADO" && e.duenio === undefined);
+});
+
+test("067 previsualizar: parámetros del contrato, devuelve el jsonb y null si la 067 no está aplicada", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const silencio = console.warn;
+  console.warn = () => {};
+  try {
+    assert.equal(await Cola.previsualizar({ grupoId: GRUPO, usuario: "ana" }), null);
+  } finally {
+    console.warn = silencio;
+  }
+  Cola.reiniciarAvisosSoloPruebas();
+  const respuesta = { cupo: 100, en_uso: 0, faltan: 100, pequeno: false, cola_restante: 0, bloqueo: null, duenio: null, unidades: [], item_ids: [] };
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: respuesta, error: null });
+  const r = await Cola.previsualizar({ grupoId: GRUPO, usuario: "ana", cupoInicial: 100, umbralPequeno: 60 });
+  assert.deepEqual(r, respuesta);
+  assert.deepEqual(llamadas("traslados_previsualizar_cola").at(-1).args, {
+    p_grupo: GRUPO, p_usuario: "ana", p_cupo_inicial: 100, p_umbral_pequeno: 60,
+  });
+  // Un formato inesperado LANZA (no se confunde con ausencia).
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: { raro: true }, error: null });
+  await assert.rejects(Cola.previsualizar({ grupoId: GRUPO, usuario: "ana" }), /formato inesperado/);
+});
+
+test("067 previsualizar: la ausencia (PGRST202) se recuerda y no se vuelve a llamar dentro del TTL", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const silencio = console.warn;
+  console.warn = () => {};
+  const reloj = mock.method(Date, "now", () => 1_000_000);
+  try {
+    assert.equal(await Cola.previsualizar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 }), null);
+    assert.equal(await Cola.previsualizar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 }), null);
+    assert.equal(llamadas("traslados_previsualizar_cola").length, 1, "el 2.º pedido no toca la base");
+    reloj.mock.mockImplementation(() => 1_000_000 + 10 * 60 * 1000 + 1);
+    assert.equal(await Cola.previsualizar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 }), null);
+    assert.equal(llamadas("traslados_previsualizar_cola").length, 2, "vencido el TTL se vuelve a probar");
+  } finally {
+    reloj.mock.restore();
+    console.warn = silencio;
+  }
+});
+
+test("067 reclamar: tras detectar la 067 ausente no reintenta la firma nueva hasta vencer el TTL (10 min)", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_reclamar = async (args) =>
+    "p_umbral_pequeno" in args ? ausente("traslados_reclamar") : { data: { sesion: { id: "s" } }, error: null };
+  const silencio = console.warn;
+  console.warn = () => {};
+  const reloj = mock.method(Date, "now", () => 5_000_000);
+  try {
+    await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 });
+    await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 });
+    assert.deepEqual(llamadas("traslados_reclamar").map((l) => "p_umbral_pequeno" in l.args), [true, false, false]);
+    reloj.mock.mockImplementation(() => 5_000_000 + 10 * 60 * 1000 + 1);
+    await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60 });
+    assert.deepEqual(
+      llamadas("traslados_reclamar").map((l) => "p_umbral_pequeno" in l.args),
+      [true, false, false, true, false],
+      "vencido el TTL se vuelve a probar la firma nueva",
+    );
+  } finally {
+    reloj.mock.restore();
+    console.warn = silencio;
+  }
+});
+
+test("067 itemsPorIds: filas completas por id, en lotes; vacío no consulta", async () => {
+  for (let i = 0; i < 120; i += 1) bd.tablas.traslados_items.push({ id: `i${i}`, despacho_id: "p1", codigo_item: String(i), descripcion: "x" });
+  assert.deepEqual(await Cola.itemsPorIds([]), []);
+  bd.log.length = 0;
+  const filas = await Cola.itemsPorIds(Array.from({ length: 120 }, (_, i) => `i${i}`));
+  assert.equal(filas.length, 120);
+  assert.equal(bd.log.filter((l) => l.tabla === "traslados_items" && l.op === "select").length, 3, "120 ids = 3 lotes de 50");
+  assert.ok(filas.every((f) => f.descripcion === "x"));
+});

@@ -948,8 +948,10 @@ export const MINIMO_REPARTO = 10;
  * @param {string} usuario
  * @param {object[]} sesiones - sesiones del grupo (`usuario`, `estado`)
  * @param {number} [tanda] - tope por pedido (`cupoExtra`), igual que `p_tanda` en la base
+ * @param {{pequeno?: boolean}} [opciones] - `pequeno`: traslado pequeño (067): nunca se reparte, 0
  */
-export function compartiblesPara(filas, usuario, sesiones, tanda = Infinity) {
+export function compartiblesPara(filas, usuario, sesiones, tanda = Infinity, { pequeno = false } = {}) {
+  if (pequeno) return 0;
   const yo = normalizar(usuario);
   const activos = new Set(
     (sesiones || []).filter((s) => s.estado === "activa").map((s) => normalizar(s.usuario)),
@@ -999,11 +1001,138 @@ async function intentarRepartir(pedido) {
       cupoInicial: pedido.cupoInicial,
       tanda: pedido.cupoExtra,
       minimo: MINIMO_REPARTO,
+      umbralPequeno: pedido.umbralPequeno,
     });
   } catch (err) {
     if (err?.codigo === "CUPO_DISPONIBLE") return null;
     throw err;
   }
+}
+
+/** Umbral de traslado pequeño de la config (0 = regla apagada; ausente = 0). */
+function umbralPequenoDe(ctx) {
+  const u = Math.trunc(Number(ctx?.config?.umbralTrasladoPequeno));
+  return u > 0 ? u : 0;
+}
+
+/**
+ * ¿Es un traslado pequeño? Misma medida que `traslados_grupo_es_pequeno` (067): renglones de TODAS las
+ * partes no inactivas del grupo, en cualquier estado salvo Borrador (aún no publicado). `partes` son las cabeceras de `GrupoModel.partesDe`
+ * (traen sus renglones embebidos).
+ */
+function grupoEsPequeno(partes, umbral) {
+  if (!(umbral > 0)) return false;
+  const total = partes
+    .filter((d) => d.inactivo !== true && d.estado !== "Borrador")
+    .reduce((n, d) => n + (d.traslados_items?.length ?? 0), 0);
+  return total <= umbral;
+}
+
+/** Numeración de partes igual a la de la vista del grupo: orden de publicación, sin los Borrador. */
+function numerarPartes(partes) {
+  const clave = (d) => String(d.publicado_at ?? d.created_at ?? "");
+  const orden = partes
+    .filter((d) => d.estado !== "Borrador")
+    .sort((a, b) => clave(a).localeCompare(clave(b)) || String(a.id).localeCompare(String(b.id)));
+  return new Map(orden.map((d, i) => [d.id, i + 1]));
+}
+
+/**
+ * Vista previa de la lista que «Empezar» asignaría (067), SOLO LECTURA: no abre sesión, no asigna, no
+ * inicia partes. La asignación real sigue siendo `solicitarCola`. Siempre responde 200 con un `modo`:
+ *  - `asignada`: ya tiene sesión activa con productos; no hay nada que previsualizar.
+ *      { modo, sesion: { estado, cupo, asignados, pendientes } }
+ *  - `cola`: lo que se le asignaría, en orden. `items` vacío = no hay nada libre ni que repartir.
+ *      { modo, items: [renglón completo + parte_num + orden], unidades: [{ despacho_id, codigo_item, orden }],
+ *        cupo, faltan, pequeno, cola_restante, bloqueo: null }
+ *  - `reparto`: la cola está vacía pero un compañero podría pasarle `compartibles` productos.
+ *      { modo, compartibles, pequeno: false, cola_restante: 0 }
+ *  - `bloqueo`: no puede pedir. `bloqueo` = SESION_TERMINADA | GRUPO_CERRADO | GRUPO_NO_EXISTE |
+ *      TRASLADO_PEQUENO_ASIGNADO (con `duenio`). { modo, bloqueo, duenio, pequeno }
+ *  `soloEstado` (?solo_estado=1): mismos campos pero `modo: 'cola'` trae `items: []`, sin `unidades`, con
+ *  `solo_estado: true` y SIN leer los renglones (`itemsPorIds`).
+ *  - `no_disponible`: la 067 no está aplicada; el front sigue con el flujo directo. { modo }
+ */
+export async function previsualizarCola(grupoId, { usuario, soloEstado = false } = {}) {
+  const { ctx } = await grupoConContexto(grupoId);
+  const nombre = nombreDe(usuario);
+  const partes = await GrupoModel.partesDe([grupoId]);
+  const vista = await vistaUsuario(ctx, grupoId, partes, nombre);
+
+  if (vista.sesion.estado === "activa" && vista.sesion.asignados > 0) {
+    return { modo: "asignada", sesion: vista.sesion };
+  }
+
+  const prev = await ColaModel.previsualizar({
+    grupoId,
+    usuario: nombre,
+    cupoInicial: ctx.config.cupoInicial,
+    umbralPequeno: umbralPequenoDe(ctx),
+  });
+  if (prev === null) return { modo: "no_disponible" };
+
+  const pequeno = prev.pequeno === true;
+  if (prev.bloqueo) {
+    return { modo: "bloqueo", bloqueo: prev.bloqueo, duenio: prev.duenio ?? null, pequeno };
+  }
+
+  const unidades = prev.unidades ?? [];
+  // `solo_estado`: chequeo barato de propiedad (modo/bloqueo/dueño/pequeño/cupo) sin cargar los renglones.
+  if (soloEstado && unidades.length > 0) {
+    return {
+      modo: "cola",
+      solo_estado: true,
+      items: [],
+      cupo: prev.cupo,
+      faltan: prev.faltan,
+      pequeno,
+      cola_restante: prev.cola_restante,
+      bloqueo: null,
+    };
+  }
+  if (unidades.length === 0) {
+    const compartibles = Number(vista.cola?.compartibles) || 0;
+    if (Number(prev.cola_restante) === 0 && Number(prev.faltan) > 0 && compartibles > 0) {
+      return { modo: "reparto", compartibles, pequeno: false, cola_restante: 0 };
+    }
+    return {
+      modo: "cola",
+      ...(soloEstado ? { solo_estado: true } : {}),
+      items: [],
+      unidades: [],
+      cupo: prev.cupo,
+      faltan: prev.faltan,
+      pequeno,
+      cola_restante: prev.cola_restante,
+      bloqueo: null,
+    };
+  }
+
+  const filas = await ColaModel.itemsPorIds(prev.item_ids ?? []);
+  const numeros = numerarPartes(partes);
+  const ordenDe = new Map(unidades.map((u) => [`${u.despacho_id}|${u.codigo_item}`, Number(u.orden)]));
+  const items = filas
+    .map((it) => ({
+      ...it,
+      parte_num: numeros.get(it.despacho_id) ?? null,
+      orden: ordenDe.get(`${it.despacho_id}|${it.codigo_item}`) ?? null,
+    }))
+    .sort(
+      (a, b) =>
+        (a.orden ?? Infinity) - (b.orden ?? Infinity) ||
+        String(a.unidad_medida ?? "").localeCompare(String(b.unidad_medida ?? "")) ||
+        String(a.id).localeCompare(String(b.id)),
+    );
+  return {
+    modo: "cola",
+    items,
+    unidades,
+    cupo: prev.cupo,
+    faltan: prev.faltan,
+    pequeno,
+    cola_restante: prev.cola_restante,
+    bloqueo: null,
+  };
 }
 
 /**
@@ -1054,6 +1183,7 @@ export async function solicitarCola(grupoId, { usuario, extra = false } = {}) {
     usuario: nombre,
     cupoInicial: ctx.config.cupoInicial,
     cupoExtra: ctx.config.cupoExtra,
+    umbralPequeno: umbralPequenoDe(ctx),
   };
   // "+40": la autoridad es la función `traslados_reclamar_extra` (049), que re-verifica DENTRO
   // del lock del grupo lo que arriba se miró sin lock. Sin la 049 (`null`; el modelo ya avisó
@@ -1099,7 +1229,14 @@ export async function solicitarCola(grupoId, { usuario, extra = false } = {}) {
     }
   }
   // R9.2: reclamar también puede dejar resuelta otra parte (p. ej. por un intercambio).
-  return { ...r, partes_sin_iniciar: sinIniciar, resolucion: await evaluarResolucion(grupoId) };
+  // `unidades_asignadas`: claves { despacho_id, codigo_item } de lo que ESTA solicitud asignó (067); el
+  // front las compara con la vista previa. `null` = la base no las informa (sin la 067).
+  return {
+    ...r,
+    unidades_asignadas: Array.isArray(r?.unidades_asignadas) ? r.unidades_asignadas : null,
+    partes_sin_iniciar: sinIniciar,
+    resolucion: await evaluarResolucion(grupoId),
+  };
 }
 
 /** "Terminé mi lista": lo que quedó sin tocar se queda con el usuario y se clasifica al cerrar. */
@@ -1185,14 +1322,19 @@ export async function vistaUsuario(ctx, grupoId, partes, usuario, { filas: filas
     },
     // compartibles: cuántos productos le pasaría el compañero más cargado si pide (053). Solo se
     // calcula con la cola vacía (es cuando el botón lo usa) para no leer las sesiones en cada sondeo.
-    cola: { restantes, compartibles: await compartiblesSiHaceFalta(grupoId, filas, usuario, restantes, ctx.config.cupoExtra) },
+    cola: {
+      restantes,
+      compartibles: await compartiblesSiHaceFalta(grupoId, filas, usuario, restantes, ctx.config.cupoExtra, {
+        pequeno: restantes === 0 && grupoEsPequeno(partes, umbralPequenoDe(ctx)),
+      }),
+    },
   };
 }
 
-async function compartiblesSiHaceFalta(grupoId, filas, usuario, restantes, tanda) {
-  if (restantes > 0) return 0;
+async function compartiblesSiHaceFalta(grupoId, filas, usuario, restantes, tanda, { pequeno = false } = {}) {
+  if (restantes > 0 || pequeno) return 0;
   try {
-    return compartiblesPara(filas, usuario, await ColaModel.sesionesDelGrupo(grupoId), tanda);
+    return compartiblesPara(filas, usuario, await ColaModel.sesionesDelGrupo(grupoId), tanda, { pequeno });
   } catch (e) {
     console.warn(`[cola] no se pudieron leer las sesiones para repartir: ${e.message}`);
     return 0;

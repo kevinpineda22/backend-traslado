@@ -35,6 +35,7 @@ const DEFAULTS = {
   umbralRevision: 0.3,
   cupoInicial: 120,
   cupoExtra: 40,
+  umbralTrasladoPequeno: 60,
   riesgo: { veces: 3, ventana: 5 },
 };
 
@@ -70,6 +71,7 @@ test("el saneo respeta valores válidos y redondea los enteros", () => {
     umbralRevision: 0.5,
     cupoInicial: 99.7,
     cupoExtra: 25,
+    umbralTrasladoPequeno: 35.4,
     riesgo: { veces: 2, ventana: 4 },
   });
   assert.deepEqual(r, {
@@ -79,9 +81,32 @@ test("el saneo respeta valores válidos y redondea los enteros", () => {
     umbralRevision: 0.5,
     cupoInicial: 100,
     cupoExtra: 25,
+    umbralTrasladoPequeno: 35,
     riesgo: { veces: 2, ventana: 4 },
   });
   assert.equal(ConfigModel.sanearPriorizacion({ activadaAt: "no es fecha" }).activadaAt, null);
+});
+
+test("umbralTrasladoPequeno: default 60, 0 = apagado es válido; inválido o ausente = default", () => {
+  const u = (v) => ConfigModel.sanearPriorizacion({ umbralTrasladoPequeno: v }).umbralTrasladoPequeno;
+  assert.equal(ConfigModel.PRIORIZACION_DEFAULT.umbralTrasladoPequeno, 60);
+  assert.equal(u(0), 0);
+  assert.equal(u("0"), 0);
+  assert.equal(u(45.6), 46);
+  assert.equal(u(undefined), 60);
+  assert.equal(u(null), 60);
+  assert.equal(u(""), 60);
+  assert.equal(u(false), 60);
+  assert.equal(u(-5), 60);
+  assert.equal(u("abc"), 60);
+  assert.equal(ConfigModel.sanearPriorizacion({}).umbralTrasladoPequeno, 60);
+});
+
+test("guardar conserva umbralTrasladoPequeno vigente si la entrada no lo trae, y 0 se persiste", async () => {
+  bd.tablas.traslados_config.push({ clave: "priorizacion", valor: { ...DEFAULTS, umbralTrasladoPequeno: 30 } });
+  assert.equal((await ConfigModel.guardarPriorizacion({ cupoExtra: 10 })).umbralTrasladoPequeno, 30);
+  assert.equal((await ConfigModel.guardarPriorizacion({ umbralTrasladoPequeno: 0 })).umbralTrasladoPequeno, 0);
+  assert.equal(filaDe("priorizacion").valor.umbralTrasladoPequeno, 0);
 });
 
 test("activadaAt se sella cuando la bandera pasa de false a true", async () => {
@@ -166,6 +191,12 @@ test("validador PUT: rechaza umbral fuera de rango y cupo no positivo; acepta pa
   assert.equal(corre({ cupoInicial: 0 }).status, 400);
   assert.equal(corre({ diasRotacion: -1 }).status, 400);
   assert.equal(corre({ activa: "si" }).status, 400);
+  // Traslado pequeño: 0 (apagado) y enteros >= 0 pasan; negativo o decimal no.
+  assert.deepEqual(corre({ umbralTrasladoPequeno: 0 }), { status: null, paso: true });
+  assert.deepEqual(corre({ umbralTrasladoPequeno: 60 }), { status: null, paso: true });
+  assert.equal(corre({ umbralTrasladoPequeno: -1 }).status, 400);
+  assert.equal(corre({ umbralTrasladoPequeno: 1.5 }).status, 400);
+  assert.equal(corre({ umbralTrasladoPequeno: "60" }).status, 400);
 });
 
 test("controlador GET/PUT /config/priorizacion responde { ok, data } y deja la clave guardada", async () => {

@@ -766,3 +766,270 @@ test("053 vista: con la cola vacía informa compartibles; con cola no lee sesion
   const v2 = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
   assert.deepEqual(v2.cola, { restantes: 1, compartibles: 0 });
 });
+
+
+/* ── 067: traslado pequeño y vista previa ────────────────────────────────── */
+
+const claveDe = (despachoId, codigo) => ({ despacho_id: despachoId, codigo_item: codigo });
+const sinAvisos = (fn) => async () => {
+  const original = console.warn;
+  console.warn = () => {};
+  try {
+    await fn();
+  } finally {
+    console.warn = original;
+  }
+};
+
+test("067 solicitar: el umbral de la config viaja a reclamar, reclamar_extra y repartir (0 = no viaja)", async () => {
+  configPriorizacion.umbralTrasladoPequeno = 60;
+  items().push(fila(P1, "Q9"));
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(rpcs("traslados_reclamar")[0].args.p_umbral_pequeno, 60);
+
+  // +40 (sesión activa, todo contado): reclamar_extra con el umbral.
+  bd.tablas.traslados_grupo_sesiones.push({ id: "s1", grupo_id: GRUPO, usuario: "ana@x.com", estado: "activa", cupo: 100, abierta_at: "2026-11-30T09:00:00Z" });
+  bd.rpcs.traslados_reclamar_extra = async () => ({ data: respuestaReclamar(), error: null });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com", extra: true });
+  assert.equal(rpcs("traslados_reclamar_extra")[0].args.p_umbral_pequeno, 60);
+
+  // Cola vacía: repartir con el umbral.
+  items().length = 0;
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar({ nuevas_unidades: 0, nuevos_renglones: 0, partes_tocadas: [], cola_restante: 0 }), error: null });
+  bd.rpcs.traslados_repartir = async () => ({ data: repartido({ robados: 0, nuevas_unidades: 0 }), error: null });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "beto@x.com" });
+  assert.equal(rpcs("traslados_repartir")[0].args.p_umbral_pequeno, 60);
+
+  configPriorizacion.umbralTrasladoPequeno = 0;
+  bd.log.length = 0;
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "beto@x.com" });
+  assert.equal("p_umbral_pequeno" in rpcs("traslados_repartir")[0].args, false);
+  assert.equal("p_umbral_pequeno" in rpcs("traslados_reclamar")[0].args, false);
+});
+
+test("067 solicitar: la respuesta trae las claves de lo asignado (unidades_asignadas); null si la base no las informa", async () => {
+  const claves = [claveDe(P1, "Q1"), claveDe(P2, "Q2")];
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar({ unidades_asignadas: claves, pequeno: false }), error: null });
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(r.unidades_asignadas, claves);
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar(), error: null });
+  assert.equal((await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" })).unidades_asignadas, null);
+  // Con repartir, las claves son las robadas.
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar({ nuevas_unidades: 0, nuevos_renglones: 0, partes_tocadas: [], cola_restante: 0 }), error: null });
+  bd.rpcs.traslados_repartir = async () => ({ data: repartido({ unidades_asignadas: [claveDe(P1, "B1")] }), error: null });
+  assert.deepEqual((await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" })).unidades_asignadas, [claveDe(P1, "B1")]);
+});
+
+test("067 solicitar: TRASLADO_PEQUENO_ASIGNADO propaga 409 con duenio y no inicia ninguna parte", async () => {
+  configPriorizacion.umbralTrasladoPequeno = 60;
+  bd.rpcs.traslados_reclamar = async () => ({ data: null, error: { code: "P0001", message: "TRASLADOS_PEQUENO_ASIGNADO", details: "ana@x.com" } });
+  await assert.rejects(Priorizacion.solicitarCola(GRUPO, { usuario: "beto@x.com" }), (e) => {
+    assert.equal(e.statusCode, 409);
+    assert.equal(e.codigo, "TRASLADO_PEQUENO_ASIGNADO");
+    assert.equal(e.duenio, "ana@x.com");
+    return true;
+  });
+  assert.equal(despacho(P2).estado, "Creado");
+});
+
+test("067 solicitar sin la migración (PGRST202 con el argumento): cae a la firma de antes y la asignación sigue", sinAvisos(async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  configPriorizacion.umbralTrasladoPequeno = 60;
+  bd.rpcs.traslados_reclamar = async (args) =>
+    "p_umbral_pequeno" in args
+      ? { data: null, error: { code: "PGRST202", message: "Could not find the function public.traslados_reclamar(...)" } }
+      : { data: respuestaReclamar(), error: null };
+  const r = await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(r.nuevas_unidades, 2);
+  assert.equal(rpcs("traslados_reclamar").length, 2);
+}));
+
+test("067 compartiblesPara: un traslado pequeño nunca se reparte (0)", () => {
+  const filas = [];
+  for (let i = 1; i <= 20; i += 1) filas.push({ despacho_id: P1, codigo_item: `B${i}`, asignado_a: "beto@x.com", cantidad_despachador: null, motivo: null, agotado: false });
+  const ses = [{ usuario: "ana@x.com", estado: "activa" }, { usuario: "beto@x.com", estado: "activa" }];
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", ses), 10);
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", ses, Infinity, { pequeno: true }), 0);
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", ses, Infinity, { pequeno: false }), 10);
+});
+
+test("067 vista: con la cola vacía, un grupo pequeño informa compartibles 0 (y sin leer sesiones); sin umbral sigue igual", async () => {
+  bd.tablas.traslados_grupo_sesiones.push(SES("beto@x.com"));
+  loteDe("beto@x.com", 24); // 24 renglones <= 60
+  configPriorizacion.umbralTrasladoPequeno = 0;
+  assert.equal((await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" })).cola.compartibles, 12);
+  configPriorizacion.umbralTrasladoPequeno = 60;
+  assert.deepEqual((await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" })).cola, { restantes: 0, compartibles: 0 });
+  configPriorizacion.umbralTrasladoPequeno = 20; // 24 > 20: grande
+  assert.equal((await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" })).cola.compartibles, 12);
+});
+
+test("067 vista: la medida cuenta partes en cualquier estado (Recolectado) pero no las inactivas", async () => {
+  bd.tablas.traslados_grupo_sesiones.push(SES("beto@x.com"));
+  loteDe("beto@x.com", 24);
+  for (let i = 0; i < 40; i += 1) items().push(fila(P3, `R${i}`)); // parte Recolectado: 64 renglones > 60
+  configPriorizacion.umbralTrasladoPequeno = 60;
+  assert.equal((await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" })).cola.compartibles, 12, "64 > 60: grande");
+  despacho(P3).inactivo = true; // inactiva: no cuenta -> 24 renglones: pequeño
+  assert.equal((await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" })).cola.compartibles, 0);
+});
+
+/* ── previsualizarCola ───────────────────────────────────────────────────── */
+
+const prev = (over = {}) => ({
+  cupo: 100, en_uso: 0, faltan: 100, pequeno: false, cola_restante: 0, bloqueo: null, duenio: null,
+  unidades: [], item_ids: [], ...over,
+});
+const soloLecturas = () => bd.log.filter((l) => l.op && l.op !== "select");
+const rpcsEscritura = () => bd.log.filter((l) => l.rpc && l.rpc !== "traslados_previsualizar_cola");
+
+test("067 preview modo 'cola': renglones completos en el orden de asignación, con parte_num y orden; no escribe nada", async () => {
+  const q1a = fila(P1, "Q1", { unidad_medida: "UND" });
+  const q1b = fila(P1, "Q1", { unidad_medida: "CJ" });
+  const q2 = fila(P2, "Q2");
+  items().push(q2, q1a, q1b, fila(P1, "OTRO"));
+  bd.rpcs.traslados_previsualizar_cola = async () => ({
+    data: prev({
+      unidades: [{ ...claveDe(P2, "Q2"), orden: 1 }, { ...claveDe(P1, "Q1"), orden: 2 }],
+      item_ids: [q1a.id, q1b.id, q2.id], faltan: 100, cola_restante: 1,
+    }),
+    error: null,
+  });
+  const r = await Priorizacion.previsualizarCola(GRUPO, { usuario: " ana@x.com " });
+  assert.equal(r.modo, "cola");
+  assert.deepEqual(r.items.map((i) => `${i.codigo_item}:${i.orden}:${i.parte_num}`), ["Q2:1:3", "Q1:2:2", "Q1:2:2"]);
+  assert.ok(r.items.every((i) => i.descripcion), "filas completas");
+  assert.equal(r.cupo, 100);
+  assert.equal(r.faltan, 100);
+  assert.equal(r.pequeno, false);
+  assert.equal(r.cola_restante, 1);
+  assert.equal(r.bloqueo, null);
+  assert.equal(r.unidades.length, 2);
+  assert.deepEqual(rpcs("traslados_previsualizar_cola")[0].args, {
+    p_grupo: GRUPO, p_usuario: "ana@x.com", p_cupo_inicial: 100, p_umbral_pequeno: 0,
+  });
+  assert.deepEqual(soloLecturas(), [], "ninguna escritura en tablas");
+  assert.deepEqual(rpcsEscritura(), [], "ni reclamar, ni repartir, ni iniciar partes");
+  assert.equal(despacho(P2).estado, "Creado", "no inicia la parte Creado");
+});
+
+test("067 preview solo_estado: mismos campos con items [] y solo_estado:true, sin leer renglones", async () => {
+  const q = fila(P1, "Q1");
+  items().push(q);
+  bd.rpcs.traslados_previsualizar_cola = async () => ({
+    data: prev({ unidades: [{ ...claveDe(P1, "Q1"), orden: 1 }], item_ids: [q.id], faltan: 90, cola_restante: 4, pequeno: true }),
+    error: null,
+  });
+  bd.log.length = 0;
+  const r = await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com", soloEstado: true });
+  assert.deepEqual(r, {
+    modo: "cola", solo_estado: true, items: [], cupo: 100, faltan: 90, pequeno: true, cola_restante: 4, bloqueo: null,
+  });
+  // Con solo_estado no se lee `traslados_items` aparte (los renglones por id); sin el flag sí.
+  const lecturasItems = () => bd.log.filter((l) => l.tabla === "traslados_items" && l.op === "select").length;
+  const conFlag = lecturasItems();
+  bd.log.length = 0;
+  await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(lecturasItems() - conFlag, 1, "sin el flag hay una lectura más (itemsPorIds)");
+});
+
+test("067 preview solo_estado: bloqueo y reparto conservan su forma; cola vacía lleva el flag", async () => {
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: prev({ bloqueo: "TRASLADO_PEQUENO_ASIGNADO", duenio: "beto@x.com", pequeno: true }), error: null });
+  assert.deepEqual(await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com", soloEstado: true }), {
+    modo: "bloqueo", bloqueo: "TRASLADO_PEQUENO_ASIGNADO", duenio: "beto@x.com", pequeno: true,
+  });
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: prev(), error: null });
+  const vacia = await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com", soloEstado: true });
+  assert.equal(vacia.solo_estado, true);
+  assert.deepEqual(vacia.items, []);
+});
+
+test("067 vista: una parte Borrador con renglones no cuenta en la medida del traslado pequeño", async () => {
+  bd.tablas.traslados_grupo_sesiones.push(SES("beto@x.com"));
+  loteDe("beto@x.com", 24);
+  bd.tablas.traslados_despachos.push({
+    id: "a0000000-0000-4000-8000-0000000000b0", grupo_id: GRUPO, flujo: "llano", origen: "00301", destino: LLANO,
+    estado: "Borrador", inactivo: false, despachador_id: null, publicado_at: null,
+  });
+  for (let i = 0; i < 100; i += 1) items().push(fila("a0000000-0000-4000-8000-0000000000b0", `D${i}`));
+  configPriorizacion.umbralTrasladoPequeno = 60;
+  assert.equal((await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" })).cola.compartibles, 0, "24 <= 60: pequeño pese al Borrador");
+});
+
+test("067 preview: pasa el umbral de la config y marca pequeno", async () => {
+  configPriorizacion.umbralTrasladoPequeno = 60;
+  const q = fila(P1, "Q1");
+  items().push(q);
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: prev({ pequeno: true, unidades: [{ ...claveDe(P1, "Q1"), orden: 1 }], item_ids: [q.id] }), error: null });
+  const r = await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(r.pequeno, true);
+  assert.equal(rpcs("traslados_previsualizar_cola")[0].args.p_umbral_pequeno, 60);
+});
+
+test("067 preview modo 'asignada': con sesión activa y productos no consulta la base de la cola", async () => {
+  sembrarVista();
+  const r = await Priorizacion.previsualizarCola(GRUPO, { usuario: "ANA@x.com" });
+  assert.deepEqual(r, { modo: "asignada", sesion: { estado: "activa", cupo: 100, asignados: 3, pendientes: 3 } });
+  assert.equal(rpcs("traslados_previsualizar_cola").length, 0);
+});
+
+test("067 preview: sesión activa SIN productos asignados sí se previsualiza", async () => {
+  bd.tablas.traslados_grupo_sesiones.push(SES("ana@x.com"));
+  const q = fila(P1, "Q1");
+  items().push(q);
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: prev({ unidades: [{ ...claveDe(P1, "Q1"), orden: 1 }], item_ids: [q.id] }), error: null });
+  assert.equal((await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" })).modo, "cola");
+});
+
+test("067 preview modo 'reparto': cola vacía y un compañero con lo suficiente", async () => {
+  bd.tablas.traslados_grupo_sesiones.push(SES("beto@x.com"));
+  loteDe("beto@x.com", 24);
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: prev({ faltan: 100, cola_restante: 0 }), error: null });
+  assert.deepEqual(await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" }), {
+    modo: "reparto", compartibles: 12, pequeno: false, cola_restante: 0,
+  });
+});
+
+test("067 preview: cola vacía y nadie con qué repartir (o traslado pequeño) -> modo 'cola' con items []", async () => {
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: prev(), error: null });
+  const vacia = await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(vacia.modo, "cola");
+  assert.deepEqual(vacia.items, []);
+  assert.deepEqual(vacia.unidades, []);
+
+  bd.tablas.traslados_grupo_sesiones.push(SES("beto@x.com"));
+  loteDe("beto@x.com", 24);
+  configPriorizacion.umbralTrasladoPequeno = 60;
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: prev({ pequeno: true }), error: null });
+  const pequeno = await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal(pequeno.modo, "cola", "un traslado pequeño no se reparte");
+  assert.equal(pequeno.pequeno, true);
+  assert.deepEqual(pequeno.items, []);
+});
+
+test("067 preview modo 'bloqueo': SESION_TERMINADA y TRASLADO_PEQUENO_ASIGNADO con duenio", async () => {
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: prev({ bloqueo: "SESION_TERMINADA", faltan: 0 }), error: null });
+  assert.deepEqual(await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" }), {
+    modo: "bloqueo", bloqueo: "SESION_TERMINADA", duenio: null, pequeno: false,
+  });
+  bd.rpcs.traslados_previsualizar_cola = async () => ({ data: prev({ bloqueo: "TRASLADO_PEQUENO_ASIGNADO", duenio: "beto@x.com", pequeno: true }), error: null });
+  assert.deepEqual(await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" }), {
+    modo: "bloqueo", bloqueo: "TRASLADO_PEQUENO_ASIGNADO", duenio: "beto@x.com", pequeno: true,
+  });
+});
+
+test("067 preview modo 'no_disponible': sin la 067 (PGRST202) no es un error", sinAvisos(async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  assert.deepEqual(await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" }), { modo: "no_disponible" });
+}));
+
+test("067 preview: bandera apagada 409 PRIORIZACION_INACTIVA, Machado igual, usuario vacío 400, grupo inexistente 404", async () => {
+  configPriorizacion.activa = false;
+  await rechaza(Priorizacion.previsualizarCola(GRUPO, { usuario: "ana" }), 409, "PRIORIZACION_INACTIVA");
+  configPriorizacion.activa = true;
+  await rechaza(Priorizacion.previsualizarCola(GRUPO_MACHADO, { usuario: "ana" }), 409, "PRIORIZACION_INACTIVA");
+  await rechaza(Priorizacion.previsualizarCola(GRUPO, { usuario: "  " }), 400, "USUARIO_VACIO");
+  await rechaza(Priorizacion.previsualizarCola("c0000000-0000-4000-8000-0000000000ff", { usuario: "ana" }), 404);
+  assert.equal(rpcs("traslados_previsualizar_cola").length, 0);
+});

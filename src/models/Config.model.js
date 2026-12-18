@@ -205,6 +205,9 @@ export const PRIORIZACION_DEFAULT = {
   umbralRevision: 0.3,
   cupoInicial: 120,
   cupoExtra: 40,
+  // Traslado pequeño (067): un grupo con hasta este número de renglones no se reparte entre varios
+  // despachadores. 0 = regla apagada.
+  umbralTrasladoPequeno: 60,
   riesgo: { veces: 3, ventana: 5 },
 };
 
@@ -212,6 +215,13 @@ export const PRIORIZACION_DEFAULT = {
 const enteroPos = (v, def) => {
   const n = Math.round(Number(v));
   return Number.isFinite(n) && n > 0 ? n : def;
+};
+
+/** Entero >= 0 (redondeado; 0 es un valor válido) o el default. Ausente / nulo / vacío = default. */
+const enteroNoNeg = (v, def) => {
+  if (v === null || v === undefined || v === "" || typeof v === "boolean") return def;
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) && n >= 0 ? n : def;
 };
 
 /** Fecha ISO válida o null. */
@@ -235,6 +245,7 @@ export function sanearPriorizacion(v) {
     umbralRevision: Number.isFinite(umbral) && umbral > 0 && umbral <= 1 ? umbral : d.umbralRevision,
     cupoInicial: enteroPos(v?.cupoInicial, d.cupoInicial),
     cupoExtra: enteroPos(v?.cupoExtra, d.cupoExtra),
+    umbralTrasladoPequeno: enteroNoNeg(v?.umbralTrasladoPequeno, d.umbralTrasladoPequeno),
     riesgo: { veces, ventana },
   };
 }

@@ -47,6 +47,13 @@ export const ERRORES_COLA = {
     "CUPO_DISPONIBLE",
   ],
   TRASLADOS_COLA_VACIA: [409, "No quedan productos en la cola.", "COLA_VACIA"],
+  // 067 (traslado pequeño): otra persona ya lo tiene asignado y está activa. El dueño viaja en
+  // `duenio` (RAISE ... USING DETAIL) para que el front arme «Este traslado lo está haciendo X».
+  TRASLADOS_PEQUENO_ASIGNADO: [
+    409,
+    "Este traslado ya lo está haciendo otra persona.",
+    "TRASLADO_PEQUENO_ASIGNADO",
+  ],
   // 050 (compuerta de cierre): dos 409 distintos a propósito. SIN_RESOLVER = la parte todavía tiene
   // cola o dueños bloqueantes; ESTADO_CAMBIADO = otro movió la parte (carrera), no se registra.
   TRASLADOS_PARTE_SIN_RESOLVER: [
@@ -133,9 +140,22 @@ function funcionAusente(error, nombre) {
   return codigo && new RegExp(`\\b${nombre}\\b`).test(String(error.message || ""));
 }
 
+// Firmas de la 067 que se detectaron ausentes (PGRST202): se recuerda TTL_AVISO_MS para no pagar un
+// intento fallido más en cada pedido mientras la base no tenga la migración.
+const ausentes067 = new Map();
+
+function ausente067Vigente(nombre) {
+  const t = ausentes067.get(nombre);
+  if (t === undefined) return false;
+  if (Date.now() - t < TTL_AVISO_MS) return true;
+  ausentes067.delete(nombre);
+  return false;
+}
+
 /** SOLO PARA PRUEBAS (no lo usa código de producción): olvida los avisos ya emitidos. */
 export function reiniciarAvisosSoloPruebas() {
   avisados.clear();
+  ausentes067.clear();
 }
 
 /** Un aviso por función y por ventana de 10 minutos (no inunda el log en cada pedido). */
@@ -159,6 +179,9 @@ function traducirError(nombre, error, migracion = "047") {
     const [status, texto, codigo] = conocido;
     const e = createError(status, texto);
     e.codigo = codigo;
+    // PostgREST entrega el DETAIL del RAISE en `details`.
+    const duenio = clave === "TRASLADOS_PEQUENO_ASIGNADO" ? String(error.details ?? "").trim() : "";
+    if (duenio) e.duenio = duenio;
     return e;
   }
   if (error.code === CODIGO_LOCK_TIMEOUT) {
@@ -193,7 +216,8 @@ function argMotivos(motivos) {
  * `migracion`: número de la migración que crea la función (para el aviso, ej. "049").
  * `validar`: si se pasa, un resultado que no la cumple LANZA (nunca se confunde con ausencia).
  */
-async function llamarRpc(nombre, args, { opcional = false, validar = null, migracion = null } = {}) {
+async function llamarRpc(nombre, args, { opcional = false, validar = null, migracion = null, recordarAusencia = false } = {}) {
+  if (recordarAusencia && ausente067Vigente(nombre)) return null;
   for (let intento = 0; ; intento += 1) {
     const { data, error } = await supabase.rpc(nombre, args);
     if (!error) {
@@ -203,6 +227,7 @@ async function llamarRpc(nombre, args, { opcional = false, validar = null, migra
       return data;
     }
     if (opcional && funcionAusente(error, nombre)) {
+      if (recordarAusencia) ausentes067.set(nombre, Date.now());
       avisarAusenteUnaVez(nombre, error, migracion);
       return null;
     }
@@ -216,30 +241,62 @@ async function llamarRpc(nombre, args, { opcional = false, validar = null, migra
 }
 
 /**
- * Asigna al usuario los próximos productos de la cola (abre su sesión si no la tiene).
- * @returns {Promise<{sesion: object, cupo: number, en_uso: number, nuevas_unidades: number,
- *   nuevos_renglones: number, partes_tocadas: string[], cola_restante: number}>}
+ * Llama a una función que desde la 067 recibe `p_umbral_pequeno` (traslado pequeño). Con umbral 0 (regla
+ * apagada) NO se manda: sirve igual con la firma de antes y con la nueva (default 0). Con umbral > 0 se
+ * manda; si la base todavía no tiene la 067, PostgREST responde PGRST202 (la firma con ese argumento no
+ * existe): se avisa UNA vez y se reintenta UNA vez sin el argumento (camino anterior, sin la regla).
  */
-export function reclamar({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40, extra = false }) {
-  return llamarRpc("traslados_reclamar", {
-    p_grupo: grupoId,
-    p_usuario: usuario,
-    p_cupo_inicial: cupoInicial,
-    p_cupo_extra: cupoExtra,
-    p_extra: extra === true,
-  });
+async function rpcConUmbral(nombre, args, umbral, opciones = {}) {
+  const u = Math.trunc(Number(umbral));
+  if (!(u > 0)) return llamarRpc(nombre, args, opciones);
+  const clave = `${nombre}(p_umbral_pequeno)`;
+  if (ausente067Vigente(clave)) return llamarRpc(nombre, args, opciones);
+  try {
+    // Primer intento NO opcional: si la firma con el argumento no existe hay que reintentar sin él, no
+    // confundirlo con "la función no existe" (que devolvería null).
+    return await llamarRpc(nombre, { ...args, p_umbral_pequeno: u }, { ...opciones, opcional: false });
+  } catch (err) {
+    if (err?.codigo !== "COLA_NO_DISPONIBLE") throw err;
+    ausentes067.set(clave, Date.now());
+    avisarAusenteUnaVez(clave, { message: err.message }, "067");
+    return llamarRpc(nombre, args, opciones);
+  }
+}
+
+/**
+ * Asigna al usuario los próximos productos de la cola (abre su sesión si no la tiene).
+ * `umbralPequeno` (067): con > 0 y un grupo de hasta ese número de renglones se asigna TODO lo libre
+ * al dueño y nadie más lo toma (409 TRASLADO_PEQUENO_ASIGNADO con `duenio`). 0 = regla apagada.
+ * Con la 067 la respuesta suma `unidades_asignadas` (claves de lo reclamado ahora) y `pequeno`.
+ * @returns {Promise<{sesion: object, cupo: number, en_uso: number, nuevas_unidades: number,
+ *   nuevos_renglones: number, partes_tocadas: string[], cola_restante: number,
+ *   unidades_asignadas?: {despacho_id: string, codigo_item: string}[], pequeno?: boolean}>}
+ */
+export function reclamar({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40, extra = false, umbralPequeno = 0 }) {
+  return rpcConUmbral(
+    "traslados_reclamar",
+    {
+      p_grupo: grupoId,
+      p_usuario: usuario,
+      p_cupo_inicial: cupoInicial,
+      p_cupo_extra: cupoExtra,
+      p_extra: extra === true,
+    },
+    umbralPequeno,
+  );
 }
 
 /**
  * "+40" atómico (049): re-verifica DENTRO del lock del grupo que no queden pendientes y que
  * haya cola, y recién ahí concede el cupo extra. Misma forma de respuesta que `reclamar`.
  * Devuelve `null` si la 049 no está aplicada (el llamador cae a `reclamar({extra: true})`).
- * Errores: 409 CUPO_DISPONIBLE, 409 COLA_VACIA, 503 COLA_OCUPADA.
+ * Errores: 409 CUPO_DISPONIBLE, 409 COLA_VACIA, 409 TRASLADO_PEQUENO_ASIGNADO, 503 COLA_OCUPADA.
  */
-export function reclamarExtra({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40 }) {
-  return llamarRpc(
+export function reclamarExtra({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40, umbralPequeno = 0 }) {
+  return rpcConUmbral(
     "traslados_reclamar_extra",
     { p_grupo: grupoId, p_usuario: usuario, p_cupo_inicial: cupoInicial, p_cupo_extra: cupoExtra },
+    umbralPequeno,
     {
       opcional: true,
       migracion: "049",
@@ -251,19 +308,48 @@ export function reclamarExtra({ grupoId, usuario, cupoInicial = 120, cupoExtra =
 /**
  * Repartir con un compañero (053): igual que `reclamar` sin extra, pero si la cola está vacía
  * toma la MITAD (tope `tanda`) de lo sin tocar del compañero activo más cargado, si tiene al
- * menos `minimo`. Devuelve la forma de `reclamar` + { robados, donante }.
+ * menos `minimo`. Con `umbralPequeno` (067) y un traslado pequeño no roba nada. Devuelve la forma de
+ * `reclamar` + { robados, donante }.
  * Devuelve `null` si la 053 no está aplicada (el llamador sigue con el camino anterior).
- * Errores: 409 CUPO_DISPONIBLE, 409 SESION_TERMINADA, 409 GRUPO_CERRADO, 503 COLA_OCUPADA.
+ * Errores: 409 CUPO_DISPONIBLE, 409 SESION_TERMINADA, 409 GRUPO_CERRADO, 409 TRASLADO_PEQUENO_ASIGNADO,
+ * 503 COLA_OCUPADA.
  * @returns {Promise<object|null>}
  */
-export function repartir({ grupoId, usuario, cupoInicial = 120, tanda = 40, minimo = 10 }) {
-  return llamarRpc(
+export function repartir({ grupoId, usuario, cupoInicial = 120, tanda = 40, minimo = 10, umbralPequeno = 0 }) {
+  return rpcConUmbral(
     "traslados_repartir",
     { p_grupo: grupoId, p_usuario: usuario, p_cupo_inicial: cupoInicial, p_tanda: tanda, p_minimo: minimo },
+    umbralPequeno,
     {
       opcional: true,
       migracion: "053",
       validar: (d) => d !== null && typeof d === "object" && !Array.isArray(d) && d.sesion != null,
+    },
+  );
+}
+
+/**
+ * Vista previa de la lista que `reclamar` asignaría ahora (067), SIN escribir nada: ni sesión ni
+ * renglones. Devuelve `null` si la 067 no está aplicada (el llamador responde `no_disponible`).
+ * @returns {Promise<{cupo: number, en_uso: number, faltan: number, pequeno: boolean, cola_restante: number,
+ *   bloqueo: string|null, duenio: string|null, unidades: {despacho_id: string, codigo_item: string,
+ *   orden: number}[], item_ids: string[]}|null>}
+ */
+export function previsualizar({ grupoId, usuario, cupoInicial = 120, umbralPequeno = 0 }) {
+  return llamarRpc(
+    "traslados_previsualizar_cola",
+    {
+      p_grupo: grupoId,
+      p_usuario: usuario,
+      p_cupo_inicial: cupoInicial,
+      p_umbral_pequeno: Math.max(0, Math.trunc(Number(umbralPequeno)) || 0),
+    },
+    {
+      opcional: true,
+      recordarAusencia: true,
+      migracion: "067",
+      validar: (d) =>
+        d !== null && typeof d === "object" && !Array.isArray(d) && Array.isArray(d.unidades) && Array.isArray(d.item_ids),
     },
   );
 }
@@ -578,6 +664,21 @@ export async function leerFilasVivas(parteIds) {
           .select("id, despacho_id, codigo_item, asignado_a, cantidad_despachador, motivo, agotado")
           .in("despacho_id", lote)
           .order("id", { ascending: true }),
+      )),
+    );
+  }
+  return todas;
+}
+
+/** Filas COMPLETAS de los renglones con esos ids (la vista previa de la cola, 067). */
+export async function itemsPorIds(ids) {
+  if (!ids?.length) return [];
+  const todas = [];
+  for (let i = 0; i < ids.length; i += LOTE_IN) {
+    const lote = ids.slice(i, i + LOTE_IN);
+    todas.push(
+      ...(await leerPaginado(() =>
+        supabase.from("traslados_items").select("*").in("id", lote).order("id", { ascending: true }),
       )),
     );
   }
