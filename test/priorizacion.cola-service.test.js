@@ -323,6 +323,24 @@ test("vista del usuario: solo sus renglones (sin distinguir mayúsculas), ordena
   assert.ok(v.grupo && v.partes && v.resumen, "conserva el contrato de S3");
 });
 
+test("vista: 'mi lista' sigue el orden estricto (bucket, consumo DESC, código natural), sin importar la categoría", async () => {
+  const t = items();
+  const mia = (codigo, extra) => fila(P1, codigo, { asignado_a: "ana@x.com", ...extra });
+  t.push(
+    mia("M10", { bucket: 3, consumo_destino: 4, grupo: "CAT-Y" }),
+    mia("M2", { bucket: 3, consumo_destino: 4, grupo: "CAT-X" }),
+    mia("N1", { bucket: null, consumo_destino: 1000, grupo: "CAT-X" }),
+    mia("H1", { bucket: 6, consumo_destino: 500, grupo: "CAT-X" }),
+    mia("U1", { bucket: 1, consumo_destino: 1, grupo: "CAT-Z" }),
+    mia("C9", { bucket: 3, consumo_destino: 40, grupo: "CAT-Z" }),
+  );
+  bd.tablas.traslados_grupo_sesiones.push({
+    id: "s9", grupo_id: GRUPO, usuario: "ana@x.com", estado: "activa", cupo: 100, abierta_at: "2026-11-30T09:00:00Z",
+  });
+  const v = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(v.items.map((i) => i.codigo_item), ["U1", "C9", "M2", "M10", "H1", "N1"]);
+});
+
 test("vista: 'pendientes' cuenta unidades con algo sin tocar; una unidad toda contada no es pendiente", async () => {
   sembrarVista();
   // A2 queda contado completo.
@@ -912,6 +930,26 @@ test("067 preview modo 'cola': renglones completos en el orden de asignación, c
   assert.deepEqual(soloLecturas(), [], "ninguna escritura en tablas");
   assert.deepEqual(rpcsEscritura(), [], "ni reclamar, ni repartir, ni iniciar partes");
   assert.equal(despacho(P2).estado, "Creado", "no inicia la parte Creado");
+});
+
+test("068 preview: items salen en el orden estricto de la RPC (orden), no en el de la tabla ni el de item_ids", async () => {
+  const c = fila(P1, "C3");
+  const a = fila(P2, "A1");
+  const b = fila(P1, "B2");
+  items().push(c, a, b);
+  bd.rpcs.traslados_previsualizar_cola = async () => ({
+    data: prev({
+      unidades: [
+        { ...claveDe(P2, "A1"), orden: 1 },
+        { ...claveDe(P1, "B2"), orden: 2 },
+        { ...claveDe(P1, "C3"), orden: 3 },
+      ],
+      item_ids: [c.id, b.id, a.id],
+    }),
+    error: null,
+  });
+  const r = await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(r.items.map((i) => `${i.codigo_item}:${i.orden}`), ["A1:1", "B2:2", "C3:3"]);
 });
 
 test("067 preview solo_estado: mismos campos con items [] y solo_estado:true, sin leer renglones", async () => {

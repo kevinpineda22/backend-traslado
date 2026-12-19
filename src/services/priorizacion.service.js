@@ -8,7 +8,7 @@ import * as UbicacionModel from "../models/Ubicacion.model.js";
 import * as DespachoModel from "../models/Despacho.model.js";
 import { createError } from "../middleware/errorHandler.js";
 import { getFlujoPorDestino } from "../config/flujos.js";
-import { calcularBucket, UNIVERSO_MAX } from "./priorizacionBuckets.js";
+import { calcularBucket, compararPrioridad, UNIVERSO_MAX } from "./priorizacionBuckets.js";
 import * as Resolucion from "./priorizacionResolucion.js";
 import { enParalelo } from "./enParalelo.js";
 
@@ -1286,14 +1286,8 @@ export async function vistaUsuario(ctx, grupoId, partes, usuario, { filas: filas
   const { asignados, pendientes, restantes, grafias } = analizarCola(filas, usuario);
 
   const asignadosAMi = await ColaModel.itemsAsignadosA(vivas, grafias);
-  const prioridad = (it) => Number(it.bucket ?? 99);
-  asignadosAMi.sort(
-    (a, b) =>
-      prioridad(a) - prioridad(b) ||
-      (Number(b.consumo_destino) || 0) - (Number(a.consumo_destino) || 0) ||
-      String(a.codigo_item).localeCompare(String(b.codigo_item)) ||
-      String(a.id).localeCompare(String(b.id)),
-  );
+  // Mismo orden estricto que la cola (spec D2): bucket, consumo DESC, código natural; id al final.
+  asignadosAMi.sort((a, b) => compararPrioridad(a, b) || String(a.id).localeCompare(String(b.id)));
   // Etiqueta personal Bodega / PV (048, spec D6): solo la de ESTE usuario; sin marca = bodega.
   // Sin renglones no hay consulta; sin la 048 todo cae en bodega (ver Ubicacion.model). Una
   // marca anterior a `asignado_at` es de una asignación previa y se ignora (S1). Un error
