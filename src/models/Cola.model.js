@@ -144,13 +144,28 @@ function funcionAusente(error, nombre) {
 // intento fallido más en cada pedido mientras la base no tenga la migración.
 const ausentes067 = new Map();
 
+// La ausencia de la 069 caduca rápido: un PGRST202 transitorio justo después de aplicarla (esquema de
+// PostgREST aún sin recargar) no debe dejar apagado el bloque de piso durante 10 minutos.
+const TTL_AUSENTE_069_MS = 60 * 1000;
+
 function ausente067Vigente(nombre) {
   const t = ausentes067.get(nombre);
   if (t === undefined) return false;
-  if (Date.now() - t < TTL_AVISO_MS) return true;
+  const ttl = nombre === CLAVE_AUSENTE_069 ? TTL_AUSENTE_069_MS : TTL_AVISO_MS;
+  if (Date.now() - t < ttl) return true;
   ausentes067.delete(nombre);
   return false;
 }
+
+/** ¿Se detectó hace poco que la base NO tiene la 069? Quien pinta `piso` no debe marcarlo en ese caso:
+ *  SQL asigna con el orden de la 068 y la UI agruparía un bloque que no existe. */
+export function ausente069Vigente() {
+  return ausente067Vigente(CLAVE_AUSENTE_069);
+}
+
+/** Clave COMPARTIDA de la ausencia de la 069 (bloque de piso): reclamar, extra, repartir y la vista previa
+ *  caen juntas a la 068 en cuanto una detecta que falta. Misma TTL que las de la 067. */
+const CLAVE_AUSENTE_069 = "migracion:069";
 
 /** SOLO PARA PRUEBAS (no lo usa código de producción): olvida los avisos ya emitidos. */
 export function reiniciarAvisosSoloPruebas() {
@@ -240,40 +255,71 @@ async function llamarRpc(nombre, args, { opcional = false, validar = null, migra
   }
 }
 
+/** Lista de piso lista para mandar: strings no vacíos, o `[]` (= no se manda `p_categorias_piso`). */
+function listaPisoParaRpc(categoriasPiso) {
+  return Array.isArray(categoriasPiso) ? categoriasPiso.filter((c) => typeof c === "string" && c.trim() !== "") : [];
+}
+
 /**
- * Llama a una función que desde la 067 recibe `p_umbral_pequeno` (traslado pequeño). Con umbral 0 (regla
- * apagada) NO se manda: sirve igual con la firma de antes y con la nueva (default 0). Con umbral > 0 se
- * manda; si la base todavía no tiene la 067, PostgREST responde PGRST202 (la firma con ese argumento no
- * existe): se avisa UNA vez y se reintenta UNA vez sin el argumento (camino anterior, sin la regla).
+ * Llama a una función que puede recibir argumentos OPCIONALES de migraciones posteriores. `opcionales` va del
+ * más NUEVO al más viejo: `{ arg, valor, activo, clave, migracion }`. Solo se mandan los `activo` que no estén
+ * marcados ausentes. Si la base todavía no tiene la firma con ese argumento, PostgREST responde PGRST202
+ * (COLA_NO_DISPONIBLE): se quita el opcional más nuevo que siga presente, se marca ausente (TTL), se avisa UNA
+ * vez y se reintenta. Sin opcionales activos es exactamente `llamarRpc(nombre, args, opciones)`.
+ *   - 067: `p_umbral_pequeno` (traslado pequeño); con umbral 0 NO se manda.
+ *   - 069: `p_categorias_piso` (bloque de piso); sin lista NO se manda. Su ausencia usa una clave compartida.
  */
-async function rpcConUmbral(nombre, args, umbral, opciones = {}) {
-  const u = Math.trunc(Number(umbral));
-  if (!(u > 0)) return llamarRpc(nombre, args, opciones);
-  const clave = `${nombre}(p_umbral_pequeno)`;
-  if (ausente067Vigente(clave)) return llamarRpc(nombre, args, opciones);
-  try {
-    // Primer intento NO opcional: si la firma con el argumento no existe hay que reintentar sin él, no
-    // confundirlo con "la función no existe" (que devolvería null).
-    return await llamarRpc(nombre, { ...args, p_umbral_pequeno: u }, { ...opciones, opcional: false });
-  } catch (err) {
-    if (err?.codigo !== "COLA_NO_DISPONIBLE") throw err;
-    ausentes067.set(clave, Date.now());
-    avisarAusenteUnaVez(clave, { message: err.message }, "067");
-    return llamarRpc(nombre, args, opciones);
+async function rpcConOpcionales(nombre, args, opcionales, opciones = {}) {
+  const presentes = opcionales.filter((o) => o.activo && !ausente067Vigente(o.clave));
+  while (presentes.length > 0) {
+    const extra = Object.fromEntries(presentes.map((o) => [o.arg, o.valor]));
+    try {
+      // Intento NO opcional: si la firma con el argumento no existe hay que reintentar sin él, no
+      // confundirlo con "la función no existe" (que devolvería null).
+      return await llamarRpc(nombre, { ...args, ...extra }, { ...opciones, opcional: false });
+    } catch (err) {
+      if (err?.codigo !== "COLA_NO_DISPONIBLE") throw err;
+      const quitado = presentes.shift();
+      ausentes067.set(quitado.clave, Date.now());
+      avisarAusenteUnaVez(quitado.clave, { message: err.message }, quitado.migracion);
+    }
   }
+  return llamarRpc(nombre, args, opciones);
+}
+
+/** Opcional `p_umbral_pequeno` (067). */
+function opcionalUmbral(nombre, umbral) {
+  const u = Math.trunc(Number(umbral));
+  return { arg: "p_umbral_pequeno", valor: u, activo: u > 0, clave: `${nombre}(p_umbral_pequeno)`, migracion: "067" };
+}
+
+/** Opcional `p_categorias_piso` (069). */
+function opcionalPiso(categoriasPiso) {
+  const lista = listaPisoParaRpc(categoriasPiso);
+  return { arg: "p_categorias_piso", valor: lista, activo: lista.length > 0, clave: CLAVE_AUSENTE_069, migracion: "069" };
 }
 
 /**
  * Asigna al usuario los próximos productos de la cola (abre su sesión si no la tiene).
  * `umbralPequeno` (067): con > 0 y un grupo de hasta ese número de renglones se asigna TODO lo libre
  * al dueño y nadie más lo toma (409 TRASLADO_PEQUENO_ASIGNADO con `duenio`). 0 = regla apagada.
+ * `categoriasPiso` (069): nombres de categoría de piso (ya normalizados); con lista los productos de piso se
+ * asignan como bloque (la respuesta suma `piso: true`). Vacía = no se manda (comportamiento de la 068).
  * Con la 067 la respuesta suma `unidades_asignadas` (claves de lo reclamado ahora) y `pequeno`.
  * @returns {Promise<{sesion: object, cupo: number, en_uso: number, nuevas_unidades: number,
  *   nuevos_renglones: number, partes_tocadas: string[], cola_restante: number,
  *   unidades_asignadas?: {despacho_id: string, codigo_item: string}[], pequeno?: boolean}>}
  */
-export function reclamar({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40, extra = false, umbralPequeno = 0 }) {
-  return rpcConUmbral(
+export function reclamar({
+  grupoId,
+  usuario,
+  cupoInicial = 120,
+  cupoExtra = 40,
+  extra = false,
+  umbralPequeno = 0,
+  categoriasPiso = [],
+}) {
+  return rpcConOpcionales(
     "traslados_reclamar",
     {
       p_grupo: grupoId,
@@ -282,7 +328,7 @@ export function reclamar({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40, 
       p_cupo_extra: cupoExtra,
       p_extra: extra === true,
     },
-    umbralPequeno,
+    [opcionalPiso(categoriasPiso), opcionalUmbral("traslados_reclamar", umbralPequeno)],
   );
 }
 
@@ -292,11 +338,18 @@ export function reclamar({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40, 
  * Devuelve `null` si la 049 no está aplicada (el llamador cae a `reclamar({extra: true})`).
  * Errores: 409 CUPO_DISPONIBLE, 409 COLA_VACIA, 409 TRASLADO_PEQUENO_ASIGNADO, 503 COLA_OCUPADA.
  */
-export function reclamarExtra({ grupoId, usuario, cupoInicial = 120, cupoExtra = 40, umbralPequeno = 0 }) {
-  return rpcConUmbral(
+export function reclamarExtra({
+  grupoId,
+  usuario,
+  cupoInicial = 120,
+  cupoExtra = 40,
+  umbralPequeno = 0,
+  categoriasPiso = [],
+}) {
+  return rpcConOpcionales(
     "traslados_reclamar_extra",
     { p_grupo: grupoId, p_usuario: usuario, p_cupo_inicial: cupoInicial, p_cupo_extra: cupoExtra },
-    umbralPequeno,
+    [opcionalPiso(categoriasPiso), opcionalUmbral("traslados_reclamar_extra", umbralPequeno)],
     {
       opcional: true,
       migracion: "049",
@@ -315,11 +368,19 @@ export function reclamarExtra({ grupoId, usuario, cupoInicial = 120, cupoExtra =
  * 503 COLA_OCUPADA.
  * @returns {Promise<object|null>}
  */
-export function repartir({ grupoId, usuario, cupoInicial = 120, tanda = 40, minimo = 10, umbralPequeno = 0 }) {
-  return rpcConUmbral(
+export function repartir({
+  grupoId,
+  usuario,
+  cupoInicial = 120,
+  tanda = 40,
+  minimo = 10,
+  umbralPequeno = 0,
+  categoriasPiso = [],
+}) {
+  return rpcConOpcionales(
     "traslados_repartir",
     { p_grupo: grupoId, p_usuario: usuario, p_cupo_inicial: cupoInicial, p_tanda: tanda, p_minimo: minimo },
-    umbralPequeno,
+    [opcionalPiso(categoriasPiso), opcionalUmbral("traslados_repartir", umbralPequeno)],
     {
       opcional: true,
       migracion: "053",
@@ -331,12 +392,14 @@ export function repartir({ grupoId, usuario, cupoInicial = 120, tanda = 40, mini
 /**
  * Vista previa de la lista que `reclamar` asignaría ahora (067), SIN escribir nada: ni sesión ni
  * renglones. Devuelve `null` si la 067 no está aplicada (el llamador responde `no_disponible`).
+ * Con `categoriasPiso` (069) se manda `p_categorias_piso` y cada unidad trae además `piso` y `tramo`; sin
+ * lista (o sin la 069) la llamada es la de la 067, sin esas claves.
  * @returns {Promise<{cupo: number, en_uso: number, faltan: number, pequeno: boolean, cola_restante: number,
  *   bloqueo: string|null, duenio: string|null, unidades: {despacho_id: string, codigo_item: string,
- *   orden: number}[], item_ids: string[]}|null>}
+ *   orden: number, piso?: boolean, tramo?: number}[], item_ids: string[]}|null>}
  */
-export function previsualizar({ grupoId, usuario, cupoInicial = 120, umbralPequeno = 0 }) {
-  return llamarRpc(
+export function previsualizar({ grupoId, usuario, cupoInicial = 120, umbralPequeno = 0, categoriasPiso = [] }) {
+  return rpcConOpcionales(
     "traslados_previsualizar_cola",
     {
       p_grupo: grupoId,
@@ -344,6 +407,7 @@ export function previsualizar({ grupoId, usuario, cupoInicial = 120, umbralPeque
       p_cupo_inicial: cupoInicial,
       p_umbral_pequeno: Math.max(0, Math.trunc(Number(umbralPequeno)) || 0),
     },
+    [opcionalPiso(categoriasPiso)],
     {
       opcional: true,
       recordarAusencia: true,
@@ -661,7 +725,7 @@ export async function leerFilasVivas(parteIds) {
       ...(await leerPaginado(() =>
         supabase
           .from("traslados_items")
-          .select("id, despacho_id, codigo_item, asignado_a, cantidad_despachador, motivo, agotado")
+          .select("id, despacho_id, codigo_item, categoria, bucket, consumo_destino, asignado_a, cantidad_despachador, motivo, agotado")
           .in("despacho_id", lote)
           .order("id", { ascending: true }),
       )),

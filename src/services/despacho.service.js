@@ -37,6 +37,7 @@ import { getFlujoPorDestino, esFlujoAbc } from "../config/flujos.js";
 import { fechaHoraLegible } from "../config/tiempo.js";
 import { estaCerradoSinRecolectar } from "../config/motivos.js";
 import { analitica as calcularAnalitica } from "./analitica.service.js";
+import { esPisoPorUnidad, unidadesDePiso } from "./categoriaPiso.js";
 import ExcelJS from "exceljs";
 
 /**
@@ -94,8 +95,39 @@ export function itemsEnDespachosActivos() {
  */
 export async function obtener(id, { conClase = false } = {}) {
   const despacho = await DespachoModel.findById(id);
-  if (!despacho || !conClase) return despacho;
-  return conClaseLlano(despacho);
+  if (!despacho) return despacho;
+  // La lectura de la config (piso) y la de las clases (monitor) son independientes: en paralelo.
+  const [lista] = await Promise.all([listaPisoDe(despacho), conClase ? conClaseLlano(despacho) : null]);
+  return marcarPiso(despacho, lista);
+}
+
+/**
+ * Marca `piso` (true / false) en cada ítem de una parte de un grupo de Llano cuando el bloque de piso
+ * (069) está prendido y la lista tiene nombres: es la ÚNICA fuente de `piso` para el panel del
+ * despachador (el front no normaliza nada). Sin grupo, sin priorización activa, sin interruptor o sin
+ * lista el payload sale IGUAL que antes (sin la clave). Best-effort, como `conClaseLlano`: si la config
+ * falla, el detalle sale sin `piso` y sin error.
+ */
+async function listaPisoDe(despacho) {
+  if (!despacho.grupo_id) return [];
+  const items = despacho.traslados_items;
+  if (!Array.isArray(items) || items.length === 0) return [];
+  try {
+    const ctx = await Priorizacion.contextoPriorizacion(despacho.destino, { sinCadencias: true });
+    // Sin la 069 en la base (ausencia detectada) no se marca: SQL asigna con el orden de la 068.
+    return ctx ? Priorizacion.categoriasPisoEfectivas(ctx.config) : [];
+  } catch (err) {
+    console.error(`[despacho] no se pudo leer la lista de piso de ${despacho.id}:`, err.message);
+    return [];
+  }
+}
+
+/** Marca `piso` POR UNIDAD (como SQL: una presentación de piso marca a todas las de su código). */
+function marcarPiso(despacho, lista) {
+  if (lista.length === 0) return despacho;
+  const unidades = unidadesDePiso(despacho.traslados_items, lista);
+  despacho.traslados_items = despacho.traslados_items.map((it) => ({ ...it, piso: esPisoPorUnidad(it, unidades, lista) }));
+  return despacho;
 }
 
 /**

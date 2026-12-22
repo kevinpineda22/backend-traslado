@@ -625,3 +625,157 @@ test("067 itemsPorIds: filas completas por id, en lotes; vacío no consulta", as
   assert.equal(bd.log.filter((l) => l.tabla === "traslados_items" && l.op === "select").length, 3, "120 ids = 3 lotes de 50");
   assert.ok(filas.every((f) => f.descripcion === "x"));
 });
+
+/* ── 069: bloque de piso (p_categorias_piso) ─────────────────────────────── */
+
+const PISO = ["CARBON", "PANITOS"];
+const ausente069 = (nombre) => ({
+  data: null,
+  error: { code: "PGRST202", message: `Could not find the function public.${nombre}(p_categorias_piso) in the schema cache` },
+});
+const sinAviso = async (fn) => {
+  const original = console.warn;
+  console.warn = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.warn = original;
+  }
+};
+
+test("069 sin lista (ausente o []): NO viaja p_categorias_piso y los args son idénticos a los de antes", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const ok = async () => ({ data: { sesion: { id: "s" }, unidades: [], item_ids: [] }, error: null });
+  for (const n of ["traslados_reclamar", "traslados_reclamar_extra", "traslados_repartir", "traslados_previsualizar_cola"]) {
+    bd.rpcs[n] = ok;
+  }
+  await Cola.reclamar({ grupoId: GRUPO, usuario: "ana" });
+  await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: [] });
+  await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana", categoriasPiso: [] });
+  await Cola.repartir({ grupoId: GRUPO, usuario: "ana", categoriasPiso: [] });
+  await Cola.previsualizar({ grupoId: GRUPO, usuario: "ana" });
+  await Cola.previsualizar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: [] });
+  for (const n of ["traslados_reclamar", "traslados_reclamar_extra", "traslados_repartir", "traslados_previsualizar_cola"]) {
+    for (const l of llamadas(n)) assert.equal("p_categorias_piso" in l.args, false, n);
+  }
+  assert.deepEqual(llamadas("traslados_previsualizar_cola")[0].args, {
+    p_grupo: GRUPO, p_usuario: "ana", p_cupo_inicial: 120, p_umbral_pequeno: 0,
+  });
+});
+
+test("069 con lista: las 4 funciones mandan p_categorias_piso (y el umbral si es > 0)", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const ok = async () => ({ data: { sesion: { id: "s" }, unidades: [], item_ids: [] }, error: null });
+  for (const n of ["traslados_reclamar", "traslados_reclamar_extra", "traslados_repartir", "traslados_previsualizar_cola"]) {
+    bd.rpcs[n] = ok;
+  }
+  await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO, umbralPequeno: 60 });
+  await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO });
+  await Cola.repartir({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO });
+  await Cola.previsualizar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO });
+  assert.deepEqual(llamadas("traslados_reclamar")[0].args.p_categorias_piso, PISO);
+  assert.equal(llamadas("traslados_reclamar")[0].args.p_umbral_pequeno, 60);
+  assert.deepEqual(llamadas("traslados_reclamar_extra")[0].args.p_categorias_piso, PISO);
+  assert.equal("p_umbral_pequeno" in llamadas("traslados_reclamar_extra")[0].args, false);
+  assert.deepEqual(llamadas("traslados_repartir")[0].args.p_categorias_piso, PISO);
+  assert.deepEqual(llamadas("traslados_previsualizar_cola")[0].args.p_categorias_piso, PISO);
+});
+
+test("069 PGRST202 con ambos opcionales: reintenta sin el de la 069 y CONSERVA el umbral", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_reclamar = async (args) =>
+    "p_categorias_piso" in args ? ausente069("traslados_reclamar") : { data: { sesion: { id: "s" }, cupo: 7 }, error: null };
+  const r = await sinAviso(() => Cola.reclamar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO, umbralPequeno: 60 }));
+  assert.equal(r.cupo, 7);
+  const args = llamadas("traslados_reclamar").map((l) => [("p_categorias_piso" in l.args), l.args.p_umbral_pequeno]);
+  assert.deepEqual(args, [[true, 60], [false, 60]]);
+});
+
+test("069 sin la 069 ni la 067: cae a la llamada plana (un intento por opcional, en orden del más nuevo)", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_reclamar = async (args) =>
+    "p_categorias_piso" in args
+      ? ausente069("traslados_reclamar")
+      : "p_umbral_pequeno" in args
+        ? ausente("traslados_reclamar")
+        : { data: { sesion: { id: "s" }, cupo: 3 }, error: null };
+  const r = await sinAviso(() => Cola.reclamar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO, umbralPequeno: 60 }));
+  assert.equal(r.cupo, 3);
+  assert.deepEqual(
+    llamadas("traslados_reclamar").map((l) => [("p_categorias_piso" in l.args), ("p_umbral_pequeno" in l.args)]),
+    [[true, true], [false, true], [false, false]],
+  );
+});
+
+test("069 la ausencia es COMPARTIDA: la detectada en reclamar evita el argumento en extra, repartir y la vista previa", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_reclamar = async (args) =>
+    "p_categorias_piso" in args ? ausente069("traslados_reclamar") : { data: { sesion: { id: "s" } }, error: null };
+  const ok = async () => ({ data: { sesion: { id: "s" }, unidades: [], item_ids: [] }, error: null });
+  bd.rpcs.traslados_reclamar_extra = ok;
+  bd.rpcs.traslados_repartir = ok;
+  bd.rpcs.traslados_previsualizar_cola = ok;
+  await sinAviso(async () => {
+    await Cola.reclamar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO });
+    await Cola.reclamarExtra({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO });
+    await Cola.repartir({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO });
+    await Cola.previsualizar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO });
+  });
+  for (const n of ["traslados_reclamar_extra", "traslados_repartir", "traslados_previsualizar_cola"]) {
+    assert.equal(llamadas(n).length, 1, `${n}: una sola llamada, sin intentar la firma nueva`);
+    assert.equal("p_categorias_piso" in llamadas(n)[0].args, false, n);
+  }
+});
+
+test("069 vista previa sin la 069: reintenta con la llamada de antes (con el umbral) y marca la ausencia", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_previsualizar_cola = async (args) =>
+    "p_categorias_piso" in args
+      ? ausente069("traslados_previsualizar_cola")
+      : { data: { unidades: [], item_ids: [], cupo: 9 }, error: null };
+  const r = await sinAviso(() => Cola.previsualizar({ grupoId: GRUPO, usuario: "ana", umbralPequeno: 60, categoriasPiso: PISO }));
+  assert.equal(r.cupo, 9);
+  const ls = llamadas("traslados_previsualizar_cola");
+  assert.equal(ls.length, 2);
+  assert.equal("p_categorias_piso" in ls[1].args, false);
+  assert.equal(ls[1].args.p_umbral_pequeno, 60);
+});
+
+test("069 con la 067 ausente (la función no existe): previsualizar devuelve null, igual que antes", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_previsualizar_cola = async () => ausente("traslados_previsualizar_cola");
+  const r = await sinAviso(() => Cola.previsualizar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO }));
+  assert.equal(r, null);
+});
+
+test("069 un error de negocio con lista (409 TRASLADOS_PEQUENO_ASIGNADO) se propaga: no se confunde con ausencia", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_reclamar = async () => ({
+    data: null,
+    error: { code: "P0001", message: "TRASLADOS_PEQUENO_ASIGNADO", details: "ana" },
+  });
+  await assert.rejects(
+    Cola.reclamar({ grupoId: GRUPO, usuario: "beto", categoriasPiso: PISO }),
+    (e) => e.statusCode === 409 && e.duenio === "ana",
+  );
+  assert.equal(llamadas("traslados_reclamar").length, 1);
+});
+
+test("069 la ausencia de la 069 se recuerda solo 60 s (la de la 067 sigue en 10 min)", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_reclamar = async (args) =>
+    "p_categorias_piso" in args ? ausente069("traslados_reclamar") : { data: { sesion: { id: "s" } }, error: null };
+  const reloj = mock.method(Date, "now", () => 9_000_000);
+  try {
+    await sinAviso(() => Cola.reclamar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO }));
+    assert.equal(Cola.ausente069Vigente(), true);
+    await sinAviso(() => Cola.reclamar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO }));
+    assert.deepEqual(llamadas("traslados_reclamar").map((l) => "p_categorias_piso" in l.args), [true, false, false]);
+    reloj.mock.mockImplementation(() => 9_000_000 + 60 * 1000 + 1);
+    assert.equal(Cola.ausente069Vigente(), false);
+    await sinAviso(() => Cola.reclamar({ grupoId: GRUPO, usuario: "ana", categoriasPiso: PISO }));
+    assert.deepEqual(llamadas("traslados_reclamar").map((l) => "p_categorias_piso" in l.args), [true, false, false, true, false]);
+  } finally {
+    reloj.mock.restore();
+  }
+});

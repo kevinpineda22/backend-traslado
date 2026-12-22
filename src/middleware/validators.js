@@ -427,6 +427,12 @@ const priorizacionConfigSchema = z.object({
     .int("umbralTrasladoPequeno debe ser un entero")
     .min(0, "umbralTrasladoPequeno no puede ser negativo")
     .optional(),
+  // Bloque de piso (069): interruptor + nombres de subgrupo (lista vacía = función apagada).
+  bloquePisoActivo: z.boolean().optional(),
+  categoriasPisoLlano: z
+    .array(z.string().trim().min(1, "categoriasPisoLlano no admite nombres vacíos").max(80))
+    .max(50, "categoriasPisoLlano admite hasta 50 categorías")
+    .optional(),
   riesgo: z
     .object({
       veces: z.number().positive().optional(),

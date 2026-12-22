@@ -1,0 +1,21 @@
+[
+  { "entrada": "PAPEL HIGIENICO", "esperado": "PAPEL HIGIENICO" },
+  { "entrada": "PROTECTORES", "esperado": "PROTECTORES" },
+  { "entrada": "TAMPONES", "esperado": "TAMPONES" },
+  { "entrada": "TOALLAS HIGIENICAS", "esperado": "TOALLAS HIGIENICAS" },
+  { "entrada": "PAÑITOS", "esperado": "PANITOS" },
+  { "entrada": "SERVILLETAS", "esperado": "SERVILLETAS" },
+  { "entrada": "TOALLAS DE COCINA", "esperado": "TOALLAS DE COCINA" },
+  { "entrada": "CARBON", "esperado": "CARBON" },
+  { "entrada": "Papel Higiénico", "esperado": "PAPEL HIGIENICO" },
+  { "entrada": "  toallas   de cocina ", "esperado": "TOALLAS DE COCINA" },
+  { "entrada": "carbón ", "esperado": "CARBON" },
+  { "entrada": "Pañitos", "esperado": "PANITOS" },
+  { "entrada": "BICARBONATO", "esperado": "BICARBONATO" },
+  { "entrada": "CARBONATO", "esperado": "CARBONATO" },
+  { "entrada": "straße", "esperado": "STRAßE" },
+  { "entrada": "a b", "esperado": "A B" },
+  { "entrada": " a  ", "esperado": " A " },
+  { "entrada": "", "esperado": null },
+  { "entrada": null, "esperado": null }
+]

@@ -11,6 +11,7 @@ import { getFlujoPorDestino } from "../config/flujos.js";
 import { calcularBucket, compararPrioridad, UNIVERSO_MAX } from "./priorizacionBuckets.js";
 import * as Resolucion from "./priorizacionResolucion.js";
 import { enParalelo } from "./enParalelo.js";
+import { categoriasPisoDe, esPisoPorUnidad, normalizarCategoria, unidadesDePiso } from "./categoriaPiso.js";
 
 // Namespace (`import * as`) y no imports con nombre de Config.model: los tests mockean
 // ese módulo con una lista fija de exports, y un import con nombre que el mock no trae
@@ -948,9 +949,19 @@ export const MINIMO_REPARTO = 10;
  * @param {string} usuario
  * @param {object[]} sesiones - sesiones del grupo (`usuario`, `estado`)
  * @param {number} [tanda] - tope por pedido (`cupoExtra`), igual que `p_tanda` en la base
- * @param {{pequeno?: boolean}} [opciones] - `pequeno`: traslado pequeño (067): nunca se reparte, 0
+ * @param {{pequeno?: boolean, categoriasPiso?: string[]}} [opciones] - `pequeno`: traslado pequeño (067):
+ *   nunca se reparte, 0. `categoriasPiso` (069): espejo EXACTO de la elegibilidad de `traslados_repartir`:
+ *   una unidad de piso cuenta solo si TODAS las unidades de piso del donante en esa parte están enteras y
+ *   sin tocar y el bloque tiene `<= tanda` unidades; lo demás no cuenta (ni para el mínimo ni para la mitad).
+ *   Es un tope: el salto de bloques que no caben en la mitad puede hacer que se roben menos.
  */
-export function compartiblesPara(filas, usuario, sesiones, tanda = Infinity, { pequeno = false } = {}) {
+export function compartiblesPara(
+  filas,
+  usuario,
+  sesiones,
+  tanda = Infinity,
+  { pequeno = false, categoriasPiso = [] } = {},
+) {
   if (pequeno) return 0;
   const yo = normalizar(usuario);
   const activos = new Set(
@@ -965,18 +976,88 @@ export function compartiblesPara(filas, usuario, sesiones, tanda = Infinity, { p
     if (!unidades.has(clave)) unidades.set(clave, []);
     unidades.get(clave).push(f);
   }
-  const porDuenio = new Map();
+  const tandaEfectiva = Math.max(Number(tanda) || 0, 1);
+  const lista = new Set((categoriasPiso || []).map(normalizarCategoria).filter(Boolean));
+
+  // Una pasada por unidad: dueños, si está entera (un solo dueño, todo sin tocar), si es de piso y su
+  // prioridad (MIN bucket, MAX consumo) para el rango de universo.
+  const unidadesInfo = [];
   for (const filasUnidad of unidades.values()) {
     const duenios = new Set(filasUnidad.map((f) => (f.asignado_a ? normalizar(f.asignado_a) : "")));
-    if (duenios.size !== 1) continue;
-    const [duenio] = duenios;
-    if (!activos.has(duenio)) continue;
-    if (!filasUnidad.every((f) => DespachoModel.esMovibleAParte2(f))) continue;
-    porDuenio.set(duenio, (porDuenio.get(duenio) || 0) + 1);
+    unidadesInfo.push({
+      despacho_id: filasUnidad[0].despacho_id,
+      codigo_item: filasUnidad[0].codigo_item,
+      bucket: Math.min(...filasUnidad.map((f) => bucketDeFila(f))),
+      consumo_destino: Math.max(...filasUnidad.map((f) => Number(f.consumo_destino) || 0)),
+      duenios,
+      entera: duenios.size === 1 && !duenios.has("") && filasUnidad.every((f) => DespachoModel.esMovibleAParte2(f)),
+      piso: lista.size > 0 && filasUnidad.some((f) => lista.has(normalizarCategoria(f.categoria))),
+    });
   }
-  const max = Math.max(0, ...porDuenio.values());
-  return max >= MINIMO_REPARTO ? Math.min(Math.floor(max / 2), Math.max(Number(tanda) || 0, 1)) : 0;
+  // Rango de UNIVERSO (todas las unidades vivas): mismo orden estricto que la base.
+  const rango = new Map(
+    [...unidadesInfo]
+      .sort((a, b) => compararPrioridad(a, b) || String(a.despacho_id).localeCompare(String(b.despacho_id)))
+      .map((u, i) => [u, i + 1]),
+  );
+
+  // Tramos robables por donante: suelta entera = 1 unidad; bloque de piso = todas las unidades de piso del
+  // donante en esa parte, solo si TODAS están enteras y sin tocar y son <= tanda.
+  const tramosDe = new Map();
+  const agregar = (duenio, unidadesTramo) => {
+    if (!tramosDe.has(duenio)) tramosDe.set(duenio, []);
+    tramosDe.get(duenio).push(unidadesTramo);
+  };
+  const bloques = new Map();
+  for (const u of unidadesInfo) {
+    if (u.piso) {
+      for (const d of u.duenios) {
+        if (d === "") continue;
+        const clave = `${d}|${u.despacho_id}`;
+        const b = bloques.get(clave) ?? { duenio: d, unidades: [], entero: true };
+        b.unidades.push(u);
+        b.entero = b.entero && u.entera;
+        bloques.set(clave, b);
+      }
+    } else if (u.entera) {
+      const [duenio] = u.duenios;
+      if (activos.has(duenio)) agregar(duenio, [u]);
+    }
+  }
+  for (const b of bloques.values()) {
+    if (b.entero && b.unidades.length <= tandaEfectiva && activos.has(b.duenio)) agregar(b.duenio, b.unidades);
+  }
+
+  // Donante: el de más unidades robables (desempate: sesión más antigua, luego nombre), como la base.
+  const abiertaDe = new Map((sesiones || []).filter((s) => s.estado === "activa").map((s) => [normalizar(s.usuario), String(s.abierta_at ?? "")]));
+  const total = (d) => tramosDe.get(d).reduce((n, t) => n + t.length, 0);
+  const donante = [...tramosDe.keys()].sort(
+    (a, b) => total(b) - total(a) || (abiertaDe.get(a) ?? "").localeCompare(abiertaDe.get(b) ?? "") || a.localeCompare(b),
+  )[0];
+  if (donante === undefined || total(donante) < MINIMO_REPARTO) return 0;
+
+  // Mismo recorrido que traslados_repartir: tramos por posición (promedio de rangos, luego el menor), se
+  // toma el que cabe en lo que falta de v_n y se SALTA el que no cabe. Devuelve lo que de verdad se movería.
+  const vN = Math.min(Math.floor(total(donante) / 2), tandaEfectiva);
+  const tramos = tramosDe
+    .get(donante)
+    .map((t) => {
+      const r = t.map((u) => rango.get(u));
+      return { tam: t.length, pos: r.reduce((a, b) => a + b, 0) / r.length, min: Math.min(...r) };
+    })
+    .sort((a, b) => a.pos - b.pos || a.min - b.min);
+  let tomadas = 0;
+  for (const t of tramos) {
+    if (tomadas + t.tam <= vN) tomadas += t.tam;
+    if (tomadas >= vN) break;
+  }
+  return tomadas;
 }
+
+const bucketDeFila = (f) => {
+  const n = Number(f.bucket);
+  return f.bucket === null || f.bucket === undefined || f.bucket === "" || !Number.isFinite(n) ? 99 : n;
+};
 
 /** Ids de las partes Creado del grupo donde el usuario tiene renglones asignados. */
 async function partesCreadoConRenglonesDe(grupoId, usuario) {
@@ -1002,11 +1083,22 @@ async function intentarRepartir(pedido) {
       tanda: pedido.cupoExtra,
       minimo: MINIMO_REPARTO,
       umbralPequeno: pedido.umbralPequeno,
+      categoriasPiso: pedido.categoriasPiso,
     });
   } catch (err) {
     if (err?.codigo === "CUPO_DISPONIBLE") return null;
     throw err;
   }
+}
+
+/**
+ * Lista de piso con la que se PINTA `piso` (vista del usuario, detalle del despacho): la de la config, salvo
+ * que se haya detectado que la base no tiene la 069 (SQL asigna con el orden de la 068: marcar «Piso» en la
+ * UI mostraría un bloque que no existe).
+ */
+export function categoriasPisoEfectivas(config) {
+  if (ColaModel.ausente069Vigente?.()) return [];
+  return categoriasPisoDe(config);
 }
 
 /** Umbral de traslado pequeño de la config (0 = regla apagada; ausente = 0). */
@@ -1068,6 +1160,7 @@ export async function previsualizarCola(grupoId, { usuario, soloEstado = false }
     usuario: nombre,
     cupoInicial: ctx.config.cupoInicial,
     umbralPequeno: umbralPequenoDe(ctx),
+    categoriasPiso: categoriasPisoDe(ctx.config),
   });
   if (prev === null) return { modo: "no_disponible" };
 
@@ -1111,11 +1204,18 @@ export async function previsualizarCola(grupoId, { usuario, soloEstado = false }
   const filas = await ColaModel.itemsPorIds(prev.item_ids ?? []);
   const numeros = numerarPartes(partes);
   const ordenDe = new Map(unidades.map((u) => [`${u.despacho_id}|${u.codigo_item}`, Number(u.orden)]));
+  // 069: `piso` / `tramo` los calcula SQL (misma función que asigna); solo se copian si la base los informa.
+  const marcaDe = new Map(
+    unidades
+      .filter((u) => u.piso !== undefined)
+      .map((u) => [`${u.despacho_id}|${u.codigo_item}`, { piso: u.piso === true, tramo: u.tramo ?? null }]),
+  );
   const items = filas
     .map((it) => ({
       ...it,
       parte_num: numeros.get(it.despacho_id) ?? null,
       orden: ordenDe.get(`${it.despacho_id}|${it.codigo_item}`) ?? null,
+      ...(marcaDe.get(`${it.despacho_id}|${it.codigo_item}`) ?? {}),
     }))
     .sort(
       (a, b) =>
@@ -1184,6 +1284,7 @@ export async function solicitarCola(grupoId, { usuario, extra = false } = {}) {
     cupoInicial: ctx.config.cupoInicial,
     cupoExtra: ctx.config.cupoExtra,
     umbralPequeno: umbralPequenoDe(ctx),
+    categoriasPiso: categoriasPisoDe(ctx.config),
   };
   // "+40": la autoridad es la función `traslados_reclamar_extra` (049), que re-verifica DENTRO
   // del lock del grupo lo que arriba se miró sin lock. Sin la 049 (`null`; el modelo ya avisó
@@ -1301,9 +1402,13 @@ export async function vistaUsuario(ctx, grupoId, partes, usuario, { filas: filas
   } catch (e) {
     console.warn(`[ubicacion] no se pudieron leer las etiquetas, se muestra todo en bodega: ${e.message}`);
   }
+  // 069: `piso` solo con la lista vigente (sin lista no se agrega la clave: payload igual que antes).
+  const categoriasPiso = categoriasPisoEfectivas(ctx.config);
+  const unidadesPiso = categoriasPiso.length > 0 ? unidadesDePiso([...filas, ...asignadosAMi], categoriasPiso) : null;
   const mios = asignadosAMi.map((it) => ({
     ...it,
     ubicacion: UbicacionModel.marcaVigente(marcas.get(it.id), it),
+    ...(unidadesPiso ? { piso: esPisoPorUnidad(it, unidadesPiso, categoriasPiso) } : {}),
   }));
 
   return {
@@ -1320,15 +1425,26 @@ export async function vistaUsuario(ctx, grupoId, partes, usuario, { filas: filas
       restantes,
       compartibles: await compartiblesSiHaceFalta(grupoId, filas, usuario, restantes, ctx.config.cupoExtra, {
         pequeno: restantes === 0 && grupoEsPequeno(partes, umbralPequenoDe(ctx)),
+        categoriasPiso,
       }),
     },
   };
 }
 
-async function compartiblesSiHaceFalta(grupoId, filas, usuario, restantes, tanda, { pequeno = false } = {}) {
+async function compartiblesSiHaceFalta(
+  grupoId,
+  filas,
+  usuario,
+  restantes,
+  tanda,
+  { pequeno = false, categoriasPiso = [] } = {},
+) {
   if (restantes > 0 || pequeno) return 0;
   try {
-    return compartiblesPara(filas, usuario, await ColaModel.sesionesDelGrupo(grupoId), tanda, { pequeno });
+    return compartiblesPara(filas, usuario, await ColaModel.sesionesDelGrupo(grupoId), tanda, {
+      pequeno,
+      categoriasPiso,
+    });
   } catch (e) {
     console.warn(`[cola] no se pudieron leer las sesiones para repartir: ${e.message}`);
     return 0;

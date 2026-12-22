@@ -1,5 +1,6 @@
 import { supabase } from "../config/supabase.js";
 import { priorizacionForzada } from "../config/sandbox.js";
+import { normalizarCategoria } from "../services/categoriaPiso.js";
 
 /* =============================================
    Configuración editable desde el admin.
@@ -208,8 +209,16 @@ export const PRIORIZACION_DEFAULT = {
   // Traslado pequeño (067): un grupo con hasta este número de renglones no se reparte entre varios
   // despachadores. 0 = regla apagada.
   umbralTrasladoPequeno: 60,
+  // Bloque de piso (069): los productos de estas categorías (subgrupos) se asignan como UN bloque a un
+  // solo despachador. `bloquePisoActivo` es el interruptor (apagarlo no borra la lista); lista vacía =
+  // función apagada aunque el interruptor esté prendido.
+  bloquePisoActivo: false,
+  categoriasPisoLlano: [],
   riesgo: { veces: 3, ventana: 5 },
 };
+
+const MAX_CATEGORIAS_PISO = 50;
+const MAX_LARGO_CATEGORIA_PISO = 80;
 
 /** Entero > 0 (redondeado) o el default. */
 const enteroPos = (v, def) => {
@@ -223,6 +232,28 @@ const enteroNoNeg = (v, def) => {
   const n = Math.round(Number(v));
   return Number.isFinite(n) && n >= 0 ? n : def;
 };
+
+/**
+ * Lista de nombres de categoría de piso: solo strings, recortados, sin vacíos, SIN duplicados por clave
+ * normalizada (se conserva la primera escritura), tope de 50 entradas de 80 caracteres. Si no es un
+ * array devuelve el default. Se guarda la escritura legible; se normaliza al usar.
+ */
+function sanearCategoriasPiso(v, def) {
+  if (!Array.isArray(v)) return def;
+  const vistos = new Set();
+  const lista = [];
+  for (const crudo of v) {
+    if (typeof crudo !== "string") continue;
+    const nombre = crudo.trim();
+    if (nombre === "" || nombre.length > MAX_LARGO_CATEGORIA_PISO) continue;
+    const clave = normalizarCategoria(nombre);
+    if (clave === null || vistos.has(clave)) continue;
+    vistos.add(clave);
+    lista.push(nombre);
+    if (lista.length >= MAX_CATEGORIAS_PISO) break;
+  }
+  return lista;
+}
 
 /** Fecha ISO válida o null. */
 const fechaIso = (v) => {
@@ -246,6 +277,8 @@ export function sanearPriorizacion(v) {
     cupoInicial: enteroPos(v?.cupoInicial, d.cupoInicial),
     cupoExtra: enteroPos(v?.cupoExtra, d.cupoExtra),
     umbralTrasladoPequeno: enteroNoNeg(v?.umbralTrasladoPequeno, d.umbralTrasladoPequeno),
+    bloquePisoActivo: bool(v?.bloquePisoActivo, d.bloquePisoActivo),
+    categoriasPisoLlano: sanearCategoriasPiso(v?.categoriasPisoLlano, d.categoriasPisoLlano),
     riesgo: { veces, ventana },
   };
 }

@@ -1071,3 +1071,179 @@ test("067 preview: bandera apagada 409 PRIORIZACION_INACTIVA, Machado igual, usu
   await rechaza(Priorizacion.previsualizarCola("c0000000-0000-4000-8000-0000000000ff", { usuario: "ana" }), 404);
   assert.equal(rpcs("traslados_previsualizar_cola").length, 0);
 });
+
+/* ── 069: bloque de piso ─────────────────────────────────────────────────── */
+
+const PISO_CFG = { bloquePisoActivo: true, categoriasPisoLlano: ["CARBON", "Pañitos"] };
+const okReclamar = () =>
+  respuestaReclamar({ nuevas_unidades: 1, nuevos_renglones: 1, partes_tocadas: [], cola_restante: 5 });
+
+test("069 pedido: la lista de piso viaja SOLO con bloquePisoActivo (normalizada); apagado = sin argumento", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_reclamar = async () => ({ data: okReclamar(), error: null });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal("p_categorias_piso" in rpcs("traslados_reclamar")[0].args, false);
+
+  Object.assign(configPriorizacion, { ...PISO_CFG, bloquePisoActivo: false });
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal("p_categorias_piso" in rpcs("traslados_reclamar")[1].args, false, "interruptor apagado");
+
+  Object.assign(configPriorizacion, PISO_CFG);
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(rpcs("traslados_reclamar")[2].args.p_categorias_piso, ["CARBON", "PANITOS"]);
+});
+
+test("069 la vista previa lleva la lista solo con el interruptor, y los ítems traen piso/tramo de SQL", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const k1 = fila(P1, "K1", { unidad_medida: "UND" });
+  const s1 = fila(P1, "S1");
+  items().push(k1, s1);
+  bd.rpcs.traslados_previsualizar_cola = async () => ({
+    data: prev({
+      unidades: [
+        { ...claveDe(P1, "S1"), orden: 1, piso: false, tramo: 1 },
+        { ...claveDe(P1, "K1"), orden: 2, piso: true, tramo: 2 },
+      ],
+      item_ids: [k1.id, s1.id],
+    }),
+    error: null,
+  });
+  const sin = await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.equal("p_categorias_piso" in rpcs("traslados_previsualizar_cola")[0].args, false);
+  // Con la base sin piso (la de hoy) no se agregan claves; esta respuesta de prueba ya las trae.
+  assert.deepEqual(sin.items.map((i) => [i.codigo_item, i.piso, i.tramo]), [["S1", false, 1], ["K1", true, 2]]);
+
+  Object.assign(configPriorizacion, PISO_CFG);
+  await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(rpcs("traslados_previsualizar_cola")[1].args.p_categorias_piso, ["CARBON", "PANITOS"]);
+});
+
+test("069 la vista previa sin claves piso/tramo en SQL no inventa esas claves en los ítems", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  const q = fila(P1, "Q1");
+  items().push(q);
+  bd.rpcs.traslados_previsualizar_cola = async () => ({
+    data: prev({ unidades: [{ ...claveDe(P1, "Q1"), orden: 1 }], item_ids: [q.id] }),
+    error: null,
+  });
+  const r = await Priorizacion.previsualizarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.ok(r.items.every((i) => !("piso" in i) && !("tramo" in i)));
+});
+
+test("069 vistaUsuario marca piso en los ítems del usuario solo con lista vigente", async () => {
+  items().push(
+    fila(P1, "K1", { asignado_a: "ana@x.com", categoria: "carbón " }),
+    fila(P1, "B1", { asignado_a: "ana@x.com", categoria: "BICARBONATO" }),
+  );
+  const sinLista = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
+  assert.ok(sinLista.items.every((i) => !("piso" in i)), "sin interruptor: payload igual que antes");
+  Object.assign(configPriorizacion, PISO_CFG);
+  const conLista = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(conLista.items.map((i) => [i.codigo_item, i.piso]).sort(), [["B1", false], ["K1", true]]);
+});
+
+test("069 vistaUsuario marca piso por UNIDAD: otra presentación del mismo codigo_item también es piso", async () => {
+  items().push(
+    fila(P1, "K1", { asignado_a: "ana@x.com", categoria: "ARROZ" }),
+    fila(P1, "K1", { asignado_a: "beto@x.com", categoria: "carbón " }),
+  );
+  Object.assign(configPriorizacion, PISO_CFG);
+  const r = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(r.items.map((i) => [i.codigo_item, i.piso]), [["K1", true]]);
+});
+
+test("069 vistaUsuario no marca piso con la 069 ausente en la base (SQL asigna con el orden de la 068)", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  items().push(fila(P1, "K1", { asignado_a: "ana@x.com", categoria: "carbón " }));
+  Object.assign(configPriorizacion, PISO_CFG);
+  bd.rpcs.traslados_reclamar = async (args) =>
+    "p_categorias_piso" in args
+      ? { data: null, error: { code: "PGRST202", message: "Could not find the function public.traslados_reclamar(p_categorias_piso)" } }
+      : { data: respuestaReclamar({ nuevas_unidades: 0, cola_restante: 0 }), error: null };
+  const silencio = console.warn;
+  console.warn = () => {};
+  try {
+    await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  } finally {
+    console.warn = silencio;
+  }
+  assert.equal(Cola.ausente069Vigente(), true);
+  const r = await GruposService.obtenerGrupo(GRUPO, { usuario: "ana@x.com" });
+  assert.ok(r.items.every((i) => !("piso" in i)));
+  Cola.reiniciarAvisosSoloPruebas();
+});
+
+test("069 repartir recibe la lista de piso; sin interruptor no", async () => {
+  Cola.reiniciarAvisosSoloPruebas();
+  bd.rpcs.traslados_reclamar = async () => ({ data: respuestaReclamar({ nuevas_unidades: 0, cola_restante: 0 }), error: null });
+  bd.rpcs.traslados_repartir = async () => ({ data: repartido(), error: null });
+  Object.assign(configPriorizacion, PISO_CFG);
+  await Priorizacion.solicitarCola(GRUPO, { usuario: "ana@x.com" });
+  assert.deepEqual(rpcs("traslados_repartir")[0].args.p_categorias_piso, ["CARBON", "PANITOS"]);
+});
+
+const filasCompartir = (duenio, bloque) => {
+  const f = (despacho, codigo, categoria, over = {}) => ({
+    despacho_id: despacho, codigo_item: codigo, categoria, asignado_a: duenio,
+    cantidad_despachador: null, motivo: null, agotado: false, ...over,
+  });
+  const filas = [];
+  for (let i = 1; i <= bloque; i += 1) filas.push(f(P1, `K${i}`, "CARBON"));
+  return { f, filas };
+};
+const SESIONES = [SES("beto@x.com"), SES("ana@x.com")];
+
+test("069 compartiblesPara: donante cuyo único trabajo es un bloque de 60 con tanda 40 devuelve 0 (R8)", () => {
+  const { filas } = filasCompartir("beto@x.com", 60);
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", SESIONES, 40, { categoriasPiso: ["CARBON"] }), 0);
+  // Sin lista (switch apagado) cuenta como unidades sueltas: lo de antes.
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", SESIONES, 40), 30);
+});
+
+test("069 compartiblesPara: bloque de 30 + 20 sueltas: el bloque no cabe en v_n=25, se salta y se mueven las 20 sueltas", () => {
+  const { f, filas } = filasCompartir("beto@x.com", 30);
+  for (let i = 1; i <= 20; i += 1) filas.push(f(P1, `S${i}`, "ARROZ"));
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", SESIONES, 40, { categoriasPiso: ["CARBON"] }), 20);
+});
+
+test("069 compartiblesPara: donante con solo un bloque de 30 (<= tanda 40) ofrece 0: SQL no lo robaría (30 > mitad)", () => {
+  const { filas } = filasCompartir("beto@x.com", 30);
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", SESIONES, 40, { categoriasPiso: ["CARBON"] }), 0);
+});
+
+test("069 compartiblesPara: un bloque que sí cabe en la mitad se cuenta entero", () => {
+  const { f, filas } = filasCompartir("beto@x.com", 8);
+  for (let i = 1; i <= 20; i += 1) filas.push(f(P1, `S${i}`, "ARROZ"));
+  // 28 robables -> v_n 14; bloque (8) primero y cabe, luego 6 sueltas.
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", SESIONES, 40, { categoriasPiso: ["CARBON"] }), 14);
+});
+
+test("069 compartiblesPara: un bloque empezado (una unidad tocada) no cuenta, ni sus unidades sin tocar", () => {
+  const { f, filas } = filasCompartir("beto@x.com", 4);
+  filas.push(f(P1, "K1", "CARBON", { cantidad_despachador: 2 })); // K1 tocada en otra presentación
+  for (let i = 1; i <= 14; i += 1) filas.push(f(P1, `S${i}`, "ARROZ"));
+  // 14 sueltas -> mitad 7 (las 3 unidades de piso restantes NO suman); sin lista serían 17 -> 8.
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", SESIONES, 40, { categoriasPiso: ["CARBON"] }), 7);
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", SESIONES, 40), 8);
+});
+
+test("069 compartiblesPara: la categoría se compara normalizada y por igualdad (no subcadena)", () => {
+  const { f, filas } = filasCompartir("beto@x.com", 0);
+  for (let i = 1; i <= 12; i += 1) filas.push(f(P1, `B${i}`, "BICARBONATO"));
+  // BICARBONATO no es piso aunque contenga CARBON: son 12 sueltas -> 6.
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", SESIONES, 40, { categoriasPiso: ["CARBON"] }), 6);
+  const bloque = [];
+  for (let i = 1; i <= 12; i += 1) bloque.push(f(P1, `P${i}`, "pañitos "));
+  assert.equal(Priorizacion.compartiblesPara(bloque, "ana@x.com", SESIONES, 40, { categoriasPiso: ["PANITOS"] }), 0, "bloque de 12 > mitad 6: no se roba");
+  assert.equal(Priorizacion.compartiblesPara(bloque, "ana@x.com", SESIONES, 10, { categoriasPiso: ["PANITOS"] }), 0, "bloque de 12 > tanda 10");
+});
+
+test("069 compartiblesPara: bloques de partes distintas se evalúan por separado", () => {
+  const { f } = filasCompartir("beto@x.com", 0);
+  const filas = [];
+  for (let i = 1; i <= 8; i += 1) filas.push(f(P1, `K${i}`, "CARBON"));      // bloque de 8 en P1 (cabe)
+  for (let i = 1; i <= 50; i += 1) filas.push(f(P2, `Z${i}`, "CARBON"));      // bloque de 50 en P2 (> tanda 40)
+  for (let i = 1; i <= 4; i += 1) filas.push(f(P1, `S${i}`, "ARROZ"));
+  // Robables: 8 + 4 = 12 -> v_n 6; el bloque de 8 no cabe y se salta: solo las 4 sueltas.
+  assert.equal(Priorizacion.compartiblesPara(filas, "ana@x.com", SESIONES, 40, { categoriasPiso: ["CARBON"] }), 4);
+});

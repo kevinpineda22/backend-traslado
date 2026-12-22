@@ -36,6 +36,8 @@ const DEFAULTS = {
   cupoInicial: 120,
   cupoExtra: 40,
   umbralTrasladoPequeno: 60,
+  bloquePisoActivo: false,
+  categoriasPisoLlano: [],
   riesgo: { veces: 3, ventana: 5 },
 };
 
@@ -82,6 +84,8 @@ test("el saneo respeta valores válidos y redondea los enteros", () => {
     cupoInicial: 100,
     cupoExtra: 25,
     umbralTrasladoPequeno: 35,
+    bloquePisoActivo: false,
+    categoriasPisoLlano: [],
     riesgo: { veces: 2, ventana: 4 },
   });
   assert.equal(ConfigModel.sanearPriorizacion({ activadaAt: "no es fecha" }).activadaAt, null);
@@ -107,6 +111,50 @@ test("guardar conserva umbralTrasladoPequeno vigente si la entrada no lo trae, y
   assert.equal((await ConfigModel.guardarPriorizacion({ cupoExtra: 10 })).umbralTrasladoPequeno, 30);
   assert.equal((await ConfigModel.guardarPriorizacion({ umbralTrasladoPequeno: 0 })).umbralTrasladoPequeno, 0);
   assert.equal(filaDe("priorizacion").valor.umbralTrasladoPequeno, 0);
+});
+
+test("bloque de piso (069): defaults apagado y lista vacía", () => {
+  assert.equal(ConfigModel.PRIORIZACION_DEFAULT.bloquePisoActivo, false);
+  assert.deepEqual(ConfigModel.PRIORIZACION_DEFAULT.categoriasPisoLlano, []);
+  const r = ConfigModel.sanearPriorizacion({});
+  assert.equal(r.bloquePisoActivo, false);
+  assert.deepEqual(r.categoriasPisoLlano, []);
+});
+
+test("bloque de piso: el saneo recorta, descarta vacíos y no-strings, y deduplica por clave normalizada", () => {
+  const lista = (v) => ConfigModel.sanearPriorizacion({ categoriasPisoLlano: v }).categoriasPisoLlano;
+  assert.deepEqual(lista(["  PAPEL HIGIENICO ", "", "   ", 7, null, { a: 1 }, "CARBON"]), ["PAPEL HIGIENICO", "CARBON"]);
+  // "Carbón" y "CARBON" son la misma clave normalizada: se conserva la primera escritura.
+  assert.deepEqual(lista(["Carbón", "CARBON", " carbon "]), ["Carbón"]);
+  assert.deepEqual(lista(["PAÑITOS", "Pañitos", "PANITOS"]), ["PAÑITOS"]);
+  // No es un array → default.
+  assert.deepEqual(lista("CARBON"), []);
+  assert.deepEqual(lista({ 0: "CARBON" }), []);
+  assert.deepEqual(lista(undefined), []);
+  // Tope de 50 entradas y 80 caracteres por nombre.
+  const muchas = Array.from({ length: 80 }, (_, i) => `CAT ${i}`);
+  assert.equal(lista(muchas).length, 50);
+  assert.deepEqual(lista(["x".repeat(81), "x".repeat(80)]), ["x".repeat(80)]);
+  assert.equal(ConfigModel.sanearPriorizacion({ bloquePisoActivo: true }).bloquePisoActivo, true);
+  assert.equal(ConfigModel.sanearPriorizacion({ bloquePisoActivo: "si" }).bloquePisoActivo, false);
+});
+
+test("bloque de piso: guardar REEMPLAZA la lista (no fusiona) y conserva lo vigente si falta", async () => {
+  await ConfigModel.guardarPriorizacion({ bloquePisoActivo: true, categoriasPisoLlano: ["A", "B"] });
+  assert.deepEqual(filaDe("priorizacion").valor.categoriasPisoLlano, ["A", "B"]);
+  const r1 = await ConfigModel.guardarPriorizacion({ categoriasPisoLlano: ["C"] });
+  assert.deepEqual(r1.categoriasPisoLlano, ["C"]);
+  assert.equal(r1.bloquePisoActivo, true);
+  // Sin las claves: se conservan.
+  const r2 = await ConfigModel.guardarPriorizacion({ cupoExtra: 10 });
+  assert.deepEqual(r2.categoriasPisoLlano, ["C"]);
+  assert.equal(r2.bloquePisoActivo, true);
+  // Apagar el interruptor no borra la lista.
+  const r3 = await ConfigModel.guardarPriorizacion({ bloquePisoActivo: false });
+  assert.equal(r3.bloquePisoActivo, false);
+  assert.deepEqual(r3.categoriasPisoLlano, ["C"]);
+  // Lista vacía explícita sí la vacía.
+  assert.deepEqual((await ConfigModel.guardarPriorizacion({ categoriasPisoLlano: [] })).categoriasPisoLlano, []);
 });
 
 test("activadaAt se sella cuando la bandera pasa de false a true", async () => {
@@ -197,6 +245,16 @@ test("validador PUT: rechaza umbral fuera de rango y cupo no positivo; acepta pa
   assert.equal(corre({ umbralTrasladoPequeno: -1 }).status, 400);
   assert.equal(corre({ umbralTrasladoPequeno: 1.5 }).status, 400);
   assert.equal(corre({ umbralTrasladoPequeno: "60" }).status, 400);
+  // Bloque de piso (069).
+  assert.deepEqual(corre({ bloquePisoActivo: true, categoriasPisoLlano: ["CARBON", "PAÑITOS"] }), { status: null, paso: true });
+  assert.deepEqual(corre({ categoriasPisoLlano: [] }), { status: null, paso: true });
+  assert.equal(corre({ bloquePisoActivo: "si" }).status, 400);
+  assert.equal(corre({ categoriasPisoLlano: "CARBON" }).status, 400);
+  assert.equal(corre({ categoriasPisoLlano: [""] }).status, 400);
+  assert.equal(corre({ categoriasPisoLlano: ["   "] }).status, 400);
+  assert.equal(corre({ categoriasPisoLlano: [5] }).status, 400);
+  assert.equal(corre({ categoriasPisoLlano: Array.from({ length: 51 }, (_, i) => `C${i}`) }).status, 400);
+  assert.equal(corre({ categoriasPisoLlano: ["x".repeat(81)] }).status, 400);
 });
 
 test("controlador GET/PUT /config/priorizacion responde { ok, data } y deja la clave guardada", async () => {
