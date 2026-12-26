@@ -53,7 +53,7 @@ export async function obtenerOCrearAbierto({ flujo, origen, destino }) {
   throw new Error(`Error al crear el grupo de publicación: ${error.message}`);
 }
 
-/** Cierra un grupo. Es una acción explícita del admin (S4); no hay cierre automático. */
+/** Cierra un grupo sin condiciones: acción explícita del admin (S4). El automático es `cerrarSiTerminado`. */
 export async function cerrar(id) {
   const { data, error } = await supabase
     .from(TABLE)
@@ -64,6 +64,17 @@ export async function cerrar(id) {
     .maybeSingle();
   if (error) throw new Error(`Error al cerrar el grupo: ${error.message}`);
   return data;
+}
+
+/**
+ * Cierre automático: la base reevalúa «todas las partes terminadas» bajo el lock del grupo y recién
+ * ahí cierra (070), así no pisa una reactivación simultánea. Devuelve si cerró. Lanza ante cualquier
+ * error, incluida la función ausente (070 sin aplicar): nunca se cae al cierre sin lock.
+ */
+export async function cerrarSiTerminado(id) {
+  const { data, error } = await supabase.rpc("traslados_cerrar_grupo_si_terminado", { p_grupo: id });
+  if (error) throw new Error(`Error al cerrar el grupo terminado (¿falta sql/070?): ${error.message}`);
+  return data?.cerrado === true;
 }
 
 /** Un grupo por id, o null (también si la tabla no existe todavía). */
@@ -106,7 +117,8 @@ export async function partesDe(grupoIds) {
   const { data, error } = await supabase
     .from("traslados_despachos")
     .select(
-      "id, grupo_id, estado, inactivo, siesa_estado, siesa_error, siesa_docto, publicado_at, created_at, " +
+      "id, grupo_id, estado, inactivo, cerrado_sin_recolectar_at, siesa_estado, siesa_error, siesa_docto, " +
+        "publicado_at, created_at, " +
         "traslados_items(id, cantidad_despachador, motivo, agotado)",
     )
     .in("grupo_id", grupoIds);

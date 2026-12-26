@@ -294,8 +294,14 @@ export async function reactivar(id, { admin } = {}) {
       parteId: id,
       admin: String(admin ?? "").trim() || "monitor",
     });
-    // Misma forma que `setActivo` (la fila del traslado) + cuántos renglones volvieron a la cola.
-    return { ...(r.despacho ?? {}), devueltos_a_cola: r.devueltos_a_cola };
+    // Misma forma que `setActivo` (la fila del traslado) + cuántos renglones volvieron a la cola y,
+    // con la 070, a qué grupo quedó (`grupo_id` final, `grupo_reabierto`, `movido_a_grupo`).
+    const { grupo_id, grupo_reabierto, movido_a_grupo } = r;
+    return {
+      ...(r.despacho ?? {}),
+      devueltos_a_cola: r.devueltos_a_cola,
+      ...(grupo_id ? { grupo_id, grupo_reabierto, movido_a_grupo } : {}),
+    };
   }
   return DespachoModel.setActivo(id, true, null, { por: String(admin ?? "").trim() || "monitor" });
 }

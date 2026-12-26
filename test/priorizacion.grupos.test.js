@@ -116,6 +116,12 @@ beforeEach(() => {
     traslados_grupos: [],
   });
   bd.defaults.traslados_grupos = { cerrado_at: null };
+  // 070: la base reevalúa bajo el lock; acá basta con cerrar lo que sigue abierto.
+  bd.rpcs.traslados_cerrar_grupo_si_terminado = async ({ p_grupo }) => {
+    const g = grupos().find((x) => x.id === p_grupo && x.estado === "abierto");
+    if (g) Object.assign(g, { estado: "cerrado", cerrado_at: new Date().toISOString() });
+    return { data: { cerrado: Boolean(g) }, error: null };
+  };
   configPriorizacion = {
     activa: true,
     activadaAt: "2026-11-01T10:00:00.000Z",
@@ -885,6 +891,29 @@ test("W2: un grupo con alguna parte viva NO se cierra y se reutiliza", async () 
   assert.equal(grupos().length, 1);
 });
 
+test("W2: una parte congelada por «Cerrar traslado» (056) no mantiene abierto el grupo", async () => {
+  const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
+  parte("old1", g.id, { estado: "Recolectado" });
+  parte("old2", g.id, {
+    estado: "En_recoleccion",
+    inactivo: true,
+    cerrado_sin_recolectar_at: "2026-12-14T20:44:33Z",
+  });
+  sembrar({ items: 2 });
+  const r = await GruposService.publicarParcial(BORRADOR, { itemIds: ids(1) });
+  assert.notEqual(r.grupo.id, g.id);
+  assert.equal(grupos().find((x) => x.id === g.id).estado, "cerrado");
+});
+
+test("W2: una parte inactiva SIN la marca de la 056 sigue manteniendo abierto el grupo", async () => {
+  const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
+  parte("old1", g.id, { estado: "Recolectado" });
+  parte("old2", g.id, { estado: "En_recoleccion", inactivo: true });
+  sembrar({ items: 2 });
+  const r = await GruposService.publicarParcial(BORRADOR, { itemIds: ids(1) });
+  assert.equal(r.grupo.id, g.id);
+});
+
 test("W2: finalizar con un grupo todo terminal lo cierra y abre uno NUEVO para la parte", async () => {
   const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
   parte("old1", g.id, { estado: "Recolectado" });
@@ -908,6 +937,59 @@ test("W2: un grupo abierto sin partes todavía no se cierra", async () => {
   const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
   await GruposService.listarGrupos(LLANO);
   assert.equal(grupos().find((x) => x.id === g.id).estado, "abierto");
+});
+
+async function grupoTerminadoSembrado() {
+  const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
+  parte("old1", g.id, { estado: "Recolectado" });
+  return g;
+}
+
+// Los tres caminos en los que la base no cierra: nunca se cae al cierre sin lock.
+for (const [caso, handler] of [
+  ["la base ve una parte viva (reactivada entre la lectura y el cierre)", async () => ({ data: { cerrado: false }, error: null })],
+  ["la RPC no existe (070 sin aplicar)", null],
+  ["la RPC falla", async () => ({ data: null, error: { code: "55P03", message: "lock timeout" } })],
+]) {
+  test(`070: publicar reutiliza el grupo y no lo cierra si ${caso}`, async () => {
+    const g = await grupoTerminadoSembrado();
+    if (handler) bd.rpcs.traslados_cerrar_grupo_si_terminado = handler;
+    else delete bd.rpcs.traslados_cerrar_grupo_si_terminado;
+    sembrar({ items: 2 });
+    const r = await GruposService.publicarParcial(BORRADOR, { itemIds: ids(1) });
+    assert.equal(r.grupo.id, g.id);
+    assert.equal(grupos()[0].estado, "abierto");
+  });
+
+  test(`070: listarGrupos lo deja abierto si ${caso}`, async () => {
+    await grupoTerminadoSembrado();
+    if (handler) bd.rpcs.traslados_cerrar_grupo_si_terminado = handler;
+    else delete bd.rpcs.traslados_cerrar_grupo_si_terminado;
+    const lista = await GruposService.listarGrupos(LLANO);
+    assert.equal(lista[0].estado, "abierto");
+    assert.equal(grupos()[0].estado, "abierto");
+  });
+}
+
+test("070: si otro ya lo cerró (cerrado=false) no se publica en el grupo cerrado", async () => {
+  const g = await grupoTerminadoSembrado();
+  bd.rpcs.traslados_cerrar_grupo_si_terminado = async () => {
+    grupos()[0].estado = "cerrado";
+    return { data: { cerrado: false }, error: null };
+  };
+  sembrar({ items: 2 });
+  const r = await GruposService.publicarParcial(BORRADOR, { itemIds: ids(1) });
+  assert.notEqual(r.grupo.id, g.id);
+});
+
+test("070: una parte vieja movida (republicada) queda última y no renumera las del destino", async () => {
+  const g = await GrupoModel.obtenerOCrearAbierto({ flujo: "llano", origen: ORIGEN, destino: LLANO });
+  parte("dest1", g.id, { estado: "Creado", publicado_at: "2026-12-20T10:00:00Z", created_at: "2026-12-20T10:00:00Z" });
+  parte("dest2", g.id, { estado: "Creado", publicado_at: "2026-12-21T10:00:00Z", created_at: "2026-12-21T10:00:00Z" });
+  // Creada mucho antes; la 070 le sella publicado_at al moverla.
+  parte("moved", g.id, { estado: "Creado", publicado_at: "2026-12-22T10:00:00Z", created_at: "2026-12-01T10:00:00Z" });
+  const [grupo] = await GruposService.listarGrupos(LLANO);
+  assert.deepEqual(grupo.partes.map((p) => [p.id, p.parte_num]), [["dest1", 1], ["dest2", 2], ["moved", 3]]);
 });
 
 test("W4: si el borrador dejó de ser borrador antes de mover, no se mueve nada y se deshace", async () => {

@@ -16,6 +16,7 @@ const GRUPO = "c0000000-0000-4000-8000-000000000001";
 let marca;
 let llamadas;
 let rpcFalla;
+let rpcExtra;
 let estancados;
 let Alertas;
 let Controller;
@@ -42,7 +43,7 @@ before(async () => {
     reactivarParteCerrada: async (args) => {
       llamadas.push(["reactivarParteCerrada", args]);
       if (rpcFalla) throw rpcFalla;
-      return { parte_id: args.parteId, estado: "En_recoleccion", inactivo: false, devueltos_a_cola: 4, despacho: { id: args.parteId, inactivo: false } };
+      return { parte_id: args.parteId, estado: "En_recoleccion", inactivo: false, devueltos_a_cola: 4, despacho: { id: args.parteId, inactivo: false }, ...rpcExtra };
     },
   });
   mockModulo("../src/models/Config.model.js", { obtenerAlertas: async () => ({
@@ -61,6 +62,7 @@ before(async () => {
 beforeEach(() => {
   llamadas = [];
   rpcFalla = null;
+  rpcExtra = {};
   marca = null;
   estancados = [];
 });
@@ -72,6 +74,16 @@ test("parte congelada por cerrar traslado: NO limpia solo `inactivo`, delega en 
   assert.deepEqual(llamadas[1][1], { grupoId: GRUPO, parteId: D, admin: "adm@x.com" });
   assert.equal(r.devueltos_a_cola, 4);
   assert.equal(r.id, D);
+});
+
+test("070: pasa el grupo final y si se reabrió o se movió", async () => {
+  marca = { id: D, estado: "Creado", inactivo: true, grupo_id: GRUPO, cerrado_sin_recolectar_at: "2026-12-11T15:30:00Z" };
+  rpcExtra = { grupo_id: "c0000000-0000-4000-8000-000000000002", grupo_reabierto: false, movido_a_grupo: true };
+  const r = await Alertas.reactivar(D);
+  assert.deepEqual(
+    { grupo_id: r.grupo_id, grupo_reabierto: r.grupo_reabierto, movido_a_grupo: r.movido_a_grupo },
+    rpcExtra,
+  );
 });
 
 test("sin admin en el body usa «monitor» (la RPC exige un nombre)", async () => {

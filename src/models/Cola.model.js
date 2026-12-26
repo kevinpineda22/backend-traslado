@@ -477,8 +477,12 @@ export function conteoCerrarTraslado({ grupoId, parteId }) {
 
 /**
  * Reactiva una parte congelada por `cerrarTraslado` (056): vuelve a la cola lo marcado.
- * Errores: 409 NO_REACTIVABLE, GRUPO_CERRADO, PARTE_OTRO_GRUPO, 404 PARTE_NO_EXISTE.
- * @returns {Promise<{parte_id: string, estado: string, inactivo: boolean, devueltos_a_cola: number, despacho: object}>}
+ * Con la 070, si el grupo está cerrado la parte pasa al abierto de la ruta o se reabre el propio;
+ * sin ella responde 409 GRUPO_CERRADO.
+ * Errores: 409 NO_REACTIVABLE, PARTE_OTRO_GRUPO, GRUPO_REABRIR_CONFLICTO, ESTADO_CAMBIADO,
+ * 404 PARTE_NO_EXISTE.
+ * @returns {Promise<{parte_id: string, estado: string, inactivo: boolean, devueltos_a_cola: number, despacho: object,
+ *   grupo_id?: string, grupo_reabierto?: boolean, movido_a_grupo?: boolean}>}
  */
 export function reactivarParteCerrada({ grupoId, parteId, admin }) {
   return llamarRpc(

@@ -1666,8 +1666,10 @@ export async function cerrarTraslado(grupoId, parteId, { usuario } = {}) {
 /**
  * Admin: reactiva una parte congelada por «Cerrar traslado» (sin nada recolectado): lo marcado
  * vuelve a la cola. 409 NO_REACTIVABLE si tiene algo recolectado o no se cerró así.
+ * Con el grupo cerrado (070) la respuesta trae el grupo final en `grupo_id`.
  *
- * @returns {Promise<{parte_id: string, estado: string, inactivo: boolean, devueltos_a_cola: number, despacho: object}>}
+ * @returns {Promise<{parte_id: string, estado: string, inactivo: boolean, devueltos_a_cola: number, despacho: object,
+ *   grupo_id?: string, grupo_reabierto?: boolean, movido_a_grupo?: boolean}>}
  */
 export async function reactivarParteCerrada(grupoId, parteId, { admin } = {}) {
   const adminId = nombreAdmin(admin);

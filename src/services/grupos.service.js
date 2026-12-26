@@ -37,14 +37,29 @@ const ESTADOS_TERMINALES = new Set([
  */
 function grupoTerminado(despachos) {
   const publicadas = despachos.filter((d) => d.estado !== "Borrador");
-  return publicadas.length > 0 && publicadas.every((d) => ESTADOS_TERMINALES.has(d.estado));
+  return (
+    publicadas.length > 0 &&
+    publicadas.every((d) => ESTADOS_TERMINALES.has(d.estado) || esParteCongelada(d))
+  );
+}
+
+/**
+ * Parte congelada por «Cerrar traslado» sin nada recolectado (056): queda inactiva, con
+ * `cerrado_sin_recolectar_at`, y conserva su estado (Creado/En_recoleccion) para siempre.
+ * No tiene trabajo pendiente, así que no debe mantener abierto el grupo. Se recupera con
+ * «Reactivar»: si el grupo ya se cerró, la 070 mueve la parte al abierto de la ruta o reabre el
+ * propio. («Reprogramar parte» no sirve: excluye las partes inactivas.)
+ */
+function esParteCongelada(d) {
+  return d.inactivo === true && Boolean(d.cerrado_sin_recolectar_at);
 }
 
 /**
  * El grupo abierto de la ruta, o null. Si todas sus partes ya terminaron lo CIERRA y devuelve
  * null: en S3 todavía no existe el cierre explícito del admin (S4b.6), y sin esto el grupo
  * abierto acumularía todo el historial de la ruta. No es un cierre diario: solo se cierra lo
- * que ya no tiene ninguna parte viva. Best-effort: si cerrar falla, se trata como abierto.
+ * que ya no tiene ninguna parte viva. `grupoTerminado` es solo un prefiltro: quien decide es la
+ * base (070). Best-effort: si cerrar falla, se trata como abierto.
  */
 async function abiertoVigente({ origen, destino }) {
   const grupo = await GrupoModel.buscarAbierto({ origen, destino });
@@ -52,8 +67,9 @@ async function abiertoVigente({ origen, destino }) {
   const partes = await GrupoModel.partesDe([grupo.id]);
   if (!grupoTerminado(partes)) return grupo;
   try {
-    await GrupoModel.cerrar(grupo.id);
-    return null;
+    if (await GrupoModel.cerrarSiTerminado(grupo.id)) return null;
+    // No cerró: o reapareció una parte viva o ya lo había cerrado otro. Se relee el abierto.
+    return await GrupoModel.buscarAbierto({ origen, destino });
   } catch (err) {
     console.error(`[grupos] no se pudo cerrar el grupo terminado ${grupo.id}: ${err.message}`);
     return grupo;
@@ -244,8 +260,7 @@ export async function listarGrupos(destino) {
         // Un abierto cuyas partes ya terminaron todas se cierra al leerlo (ver `abiertoVigente`).
         if (estado === "abierto" && grupoTerminado(crudas)) {
           try {
-            await GrupoModel.cerrar(g.id);
-            estado = "cerrado";
+            if (await GrupoModel.cerrarSiTerminado(g.id)) estado = "cerrado";
           } catch (err) {
             console.error(`[grupos] no se pudo cerrar el grupo terminado ${g.id}: ${err.message}`);
           }
