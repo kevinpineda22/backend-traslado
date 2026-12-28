@@ -26,6 +26,7 @@ export async function listar(req, res, next) {
  * usuario X / resuelta con cierre pendiente (y el motivo si el cierre automático falló).
  * `sesiones=1` (admin) suma `sesiones` (por despachador) al grupo y a cada parte.
  * `productos=1` suma `productos`: { partes (todas), items (todos los renglones, paginados), truncado }.
+ * `porDia=1` suma `porDia`: { dias, enCurso, total } (despachado por día de Colombia).
  * 404 si no existe o la bandera está apagada.
  */
 export async function obtener(req, res, next) {
@@ -34,11 +35,13 @@ export async function obtener(req, res, next) {
     const resolucion = ["1", "true"].includes(String(req.query.resolucion ?? ""));
     const sesiones = ["1", "true"].includes(String(req.query.sesiones ?? ""));
     const productos = ["1", "true"].includes(String(req.query.productos ?? ""));
+    const porDia = ["1", "true"].includes(String(req.query.porDia ?? ""));
     const data = await GruposService.obtenerGrupo(req.params.id, {
       usuario,
       resolucion,
       ...(sesiones ? { sesiones } : {}),
       ...(productos ? { productos } : {}),
+      ...(porDia ? { porDia } : {}),
     });
     res.json({ ok: true, data });
   } catch (error) {

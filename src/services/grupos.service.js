@@ -1,5 +1,7 @@
 import * as DespachoModel from "../models/Despacho.model.js";
 import * as GrupoModel from "../models/Grupo.model.js";
+import { despachadoEnUnd } from "../models/Item.model.js";
+import { fechaISOColombia } from "../config/tiempo.js";
 import { createError } from "../middleware/errorHandler.js";
 import * as Priorizacion from "./priorizacion.service.js";
 
@@ -343,6 +345,68 @@ async function productosDelGrupo(grupoId, partesNumeradas) {
 }
 
 /**
+ * «Despachado por día» (`?porDia=1`): primero manda el estado. Una parte activa en Creado o
+ * En_recoleccion va a `enCurso` aunque traiga fecha de finalización (una reabierta conserva la
+ * anterior). Las demás cuentan en el día (Colombia) en que finalizaron su recolección; sin fecha
+ * van a `enCurso`, salvo las inactivas (congeladas o inactivadas a mano), que no entran en
+ * ninguna fila. `productos` son renglones con algo
+ * despachado y `unidades` es el total en UND.
+ *
+ * @param {{id: string, estado: string, inactivo: boolean, recoleccion_finalizada_at: string|null}[]} partes publicadas (sin Borrador)
+ * @param {{despacho_id: string, cantidad_despachador: number|null, factor: number|null}[]} items
+ */
+function despachadoPorDia(partes, items) {
+  const nueva = () => ({ partes: 0, productos: 0, unidades: 0 });
+  const dias = new Map();
+  let enCurso = null;
+  const total = nueva();
+  const filaPorParte = new Map();
+
+  for (const p of partes) {
+    const abierta = !p.inactivo && (p.estado === "Creado" || p.estado === "En_recoleccion");
+    let fila;
+    if (!abierta && p.recoleccion_finalizada_at) {
+      const fecha = fechaISOColombia(p.recoleccion_finalizada_at);
+      if (!dias.has(fecha)) dias.set(fecha, { fecha, ...nueva() });
+      fila = dias.get(fecha);
+    } else if (p.inactivo) {
+      continue;
+    } else {
+      fila = enCurso ??= nueva();
+    }
+    fila.partes += 1;
+    total.partes += 1;
+    filaPorParte.set(p.id, fila);
+  }
+
+  for (const it of items) {
+    const fila = filaPorParte.get(it.despacho_id);
+    if (!fila || !(Number(it.cantidad_despachador) > 0)) continue;
+    const unidades = despachadoEnUnd(it);
+    for (const destino of [fila, total]) {
+      destino.productos += 1;
+      destino.unidades += unidades;
+    }
+  }
+
+  // Sin esto las sumas con decimales salen como 0.30000000000000004 (factor es numeric(12,4)).
+  const redondear = (f) => ({ ...f, unidades: Math.round(f.unidades * 10_000) / 10_000 });
+  return {
+    dias: [...dias.values()].sort((a, b) => a.fecha.localeCompare(b.fecha)).map(redondear),
+    enCurso: enCurso && redondear(enCurso),
+    total: redondear(total),
+  };
+}
+
+/** Lecturas para `despachadoPorDia` cuando no se pidió también la vista de productos. */
+async function leerPartesEItems(grupoId, partesNumeradas) {
+  const publicadas = new Set(partesNumeradas.map((p) => p.id));
+  const partes = (await GrupoModel.cabecerasDePartes(grupoId)).filter((d) => publicadas.has(d.id));
+  const items = await GrupoModel.itemsDePartes(partes.map((p) => p.id));
+  return { partes, items };
+}
+
+/**
  * Vista agrupada de un grupo: un solo traslado con el avance y el estado SIESA de cada parte.
  *
  * Con `usuario` (`?usuario=`) agrega la vista de su cola (S4b): `items` (SOLO los renglones
@@ -352,8 +416,9 @@ async function productosDelGrupo(grupoId, partesNumeradas) {
  * Con `sesiones` (admin) la vista trae `sesiones` (por despachador, todo el grupo) y cada parte
  * la suya: [{usuario, estado, asignados, contados, pendientes, actualizado_at}].
  * Con `productos` suma `productos` ({partes, items, truncado}): ver `productosDelGrupo`.
+ * Con `porDia` suma `porDia` ({dias, enCurso, total}): ver `despachadoPorDia`.
  */
-export async function obtenerGrupo(id, { usuario, resolucion = false, sesiones = false, productos = false } = {}) {
+export async function obtenerGrupo(id, { usuario, resolucion = false, sesiones = false, productos = false, porDia = false } = {}) {
   const grupo = await GrupoModel.findById(id);
   if (!grupo) throw createError(404, "Grupo no encontrado");
   // Con la bandera apagada los despachos del grupo son despachos normales: el grupo no
@@ -376,6 +441,11 @@ export async function obtenerGrupo(id, { usuario, resolucion = false, sesiones =
   if (lectura?.sesiones) vista.sesiones = lectura.sesiones.grupo;
   // Opt-in (`?productos=1`): sin la bandera no se hace ninguna consulta de más.
   if (productos) vista.productos = await productosDelGrupo(id, partes);
+  // Opt-in (`?porDia=1`): con `productos` reusa lo ya leído.
+  if (porDia) {
+    const leido = vista.productos ?? (await leerPartesEItems(id, partes));
+    vista.porDia = despachadoPorDia(leido.partes, leido.items);
+  }
   const nombre = typeof usuario === "string" ? usuario.trim() : "";
   if (!nombre) return vista;
   return { ...vista, ...(await Priorizacion.vistaUsuario(ctx, id, despachos, nombre, { filas: lectura?.filas })) };

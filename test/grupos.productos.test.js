@@ -269,3 +269,79 @@ test("el resumen de la lista de despachos incluye grupo_id", async () => {
   const lista = consultas.find((c) => c.tabla === "traslados_despachos");
   assert.match(lista.cols, /(^|, )grupo_id(,|$)/);
 });
+
+test("porDia=1: agrupa por día de Colombia, separa lo que está en curso y totaliza", async () => {
+  const g = await grupoAbierto();
+  // 04:59Z del 23 todavía es 22 en Colombia; 05:00Z ya es 23.
+  parte("d2", g.id, { estado: "Recolectado", recoleccion_finalizada_at: "2026-12-23T05:00:00.000Z" });
+  parte("d1", g.id, { estado: "Auditado", recoleccion_finalizada_at: "2026-12-23T04:59:00.000Z" });
+  parte("abierta", g.id, { estado: "En_recoleccion" });
+  parte("borrador", g.id, { estado: "Borrador", recoleccion_finalizada_at: "2026-12-22T15:00:00.000Z" });
+  item("d1", 1, { cantidad_despachador: 2, factor: 48 });
+  item("d1", 2, { cantidad_despachador: 0.1, factor: null });
+  item("d1", 3, { cantidad_despachador: 0.2 });
+  item("d1", 4, { cantidad_despachador: 0 });
+  item("d2", 5, { cantidad_despachador: 3 });
+  item("abierta", 6, { cantidad_despachador: 4 });
+  item("abierta", 7);
+  item("borrador", 8, { cantidad_despachador: 9 });
+
+  const v = await GruposService.obtenerGrupo(g.id, { porDia: true });
+  assert.deepEqual(v.porDia, {
+    dias: [
+      { fecha: "2026-12-22", partes: 1, productos: 3, unidades: 96.3 },
+      { fecha: "2026-12-23", partes: 1, productos: 1, unidades: 3 },
+    ],
+    enCurso: { partes: 1, productos: 1, unidades: 4 },
+    total: { partes: 3, productos: 5, unidades: 103.3 },
+  });
+  assert.equal("productos" in v, false);
+});
+
+test("porDia=1: una inactiva sin finalizar no entra; con finalizada cuenta en su día", async () => {
+  const g = await grupoAbierto();
+  parte("congelada", g.id, { estado: "En_recoleccion", inactivo: true, cerrado_sin_recolectar_at: "2026-12-22T15:00:00.000Z" });
+  parte("manual", g.id, { inactivo: true });
+  parte("finalizada", g.id, {
+    estado: "Recolectado",
+    inactivo: true,
+    cerrado_sin_recolectar_at: "2026-12-22T15:00:00.000Z",
+    recoleccion_finalizada_at: "2026-12-22T15:00:00.000Z",
+  });
+  item("congelada", 1, { cantidad_despachador: 5 });
+  item("manual", 2, { cantidad_despachador: 5 });
+  item("finalizada", 3, { cantidad_despachador: 5 });
+
+  const v = await GruposService.obtenerGrupo(g.id, { porDia: true });
+  assert.deepEqual(v.porDia, {
+    dias: [{ fecha: "2026-12-22", partes: 1, productos: 1, unidades: 5 }],
+    enCurso: null,
+    total: { partes: 1, productos: 1, unidades: 5 },
+  });
+});
+
+test("porDia=1 con productos=1: cuenta más de 1000 renglones sin volver a leerlos", async () => {
+  const g = await grupoAbierto();
+  parte("p1", g.id, { estado: "Recolectado", recoleccion_finalizada_at: "2026-12-22T15:00:00.000Z" });
+  for (let n = 1; n <= 2200; n++) item("p1", n, { cantidad_despachador: 1 });
+
+  await GruposService.obtenerGrupo(g.id, { productos: true });
+  const soloProductos = consultas.filter((c) => c.tabla === "traslados_items").length;
+  consultas = [];
+  const v = await GruposService.obtenerGrupo(g.id, { productos: true, porDia: true });
+  assert.deepEqual(v.porDia.total, { partes: 1, productos: 2200, unidades: 2200 });
+  assert.equal(consultas.filter((c) => c.tabla === "traslados_items").length, soloProductos);
+});
+
+test("porDia=1: una parte reabierta va a «En curso» aunque conserve su fecha de finalización", async () => {
+  const g = await grupoAbierto();
+  parte("reabierta", g.id, { estado: "En_recoleccion", recoleccion_finalizada_at: "2026-12-22T15:00:00.000Z" });
+  item("reabierta", 1, { cantidad_despachador: 5 });
+
+  const v = await GruposService.obtenerGrupo(g.id, { porDia: true });
+  assert.deepEqual(v.porDia, {
+    dias: [],
+    enCurso: { partes: 1, productos: 1, unidades: 5 },
+    total: { partes: 1, productos: 1, unidades: 5 },
+  });
+});
