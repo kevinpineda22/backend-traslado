@@ -350,7 +350,8 @@ async function productosDelGrupo(grupoId, partesNumeradas) {
  * anterior). Las demás cuentan en el día (Colombia) en que finalizaron su recolección; sin fecha
  * van a `enCurso`, salvo las inactivas (congeladas o inactivadas a mano), que no entran en
  * ninguna fila. `productos` son renglones con algo
- * despachado y `unidades` es el total en UND.
+ * despachado y `unidades` es el total en UND. Cada fila de `dias` y `enCurso` trae en
+ * `despachoIds` las partes que cuenta (`total` no).
  *
  * @param {{id: string, estado: string, inactivo: boolean, recoleccion_finalizada_at: string|null}[]} partes publicadas (sin Borrador)
  * @param {{despacho_id: string, cantidad_despachador: number|null, factor: number|null}[]} items
@@ -367,14 +368,15 @@ function despachadoPorDia(partes, items) {
     let fila;
     if (!abierta && p.recoleccion_finalizada_at) {
       const fecha = fechaISOColombia(p.recoleccion_finalizada_at);
-      if (!dias.has(fecha)) dias.set(fecha, { fecha, ...nueva() });
+      if (!dias.has(fecha)) dias.set(fecha, { fecha, ...nueva(), despachoIds: [] });
       fila = dias.get(fecha);
     } else if (p.inactivo) {
       continue;
     } else {
-      fila = enCurso ??= nueva();
+      fila = enCurso ??= { ...nueva(), despachoIds: [] };
     }
     fila.partes += 1;
+    fila.despachoIds.push(p.id);
     total.partes += 1;
     filaPorParte.set(p.id, fila);
   }

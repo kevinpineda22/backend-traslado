@@ -289,10 +289,10 @@ test("porDia=1: agrupa por día de Colombia, separa lo que está en curso y tota
   const v = await GruposService.obtenerGrupo(g.id, { porDia: true });
   assert.deepEqual(v.porDia, {
     dias: [
-      { fecha: "2026-12-22", partes: 1, productos: 3, unidades: 96.3 },
-      { fecha: "2026-12-23", partes: 1, productos: 1, unidades: 3 },
+      { fecha: "2026-12-22", partes: 1, productos: 3, unidades: 96.3, despachoIds: ["d1"] },
+      { fecha: "2026-12-23", partes: 1, productos: 1, unidades: 3, despachoIds: ["d2"] },
     ],
-    enCurso: { partes: 1, productos: 1, unidades: 4 },
+    enCurso: { partes: 1, productos: 1, unidades: 4, despachoIds: ["abierta"] },
     total: { partes: 3, productos: 5, unidades: 103.3 },
   });
   assert.equal("productos" in v, false);
@@ -314,7 +314,7 @@ test("porDia=1: una inactiva sin finalizar no entra; con finalizada cuenta en su
 
   const v = await GruposService.obtenerGrupo(g.id, { porDia: true });
   assert.deepEqual(v.porDia, {
-    dias: [{ fecha: "2026-12-22", partes: 1, productos: 1, unidades: 5 }],
+    dias: [{ fecha: "2026-12-22", partes: 1, productos: 1, unidades: 5, despachoIds: ["finalizada"] }],
     enCurso: null,
     total: { partes: 1, productos: 1, unidades: 5 },
   });
@@ -341,7 +341,7 @@ test("porDia=1: una parte reabierta va a «En curso» aunque conserve su fecha d
   const v = await GruposService.obtenerGrupo(g.id, { porDia: true });
   assert.deepEqual(v.porDia, {
     dias: [],
-    enCurso: { partes: 1, productos: 1, unidades: 5 },
+    enCurso: { partes: 1, productos: 1, unidades: 5, despachoIds: ["reabierta"] },
     total: { partes: 1, productos: 1, unidades: 5 },
   });
 });
